@@ -1,88 +1,72 @@
-name: Export checked Mac archive for operator signing
+name: Verify packaged Blaze appearance on macOS 26
 on:
   workflow_dispatch:
-    inputs:
-      source_run_id:
-        description: Completed main Mac workflow run
-        required: true
-        type: string
-      source_sha:
-        description: Exact tested main commit
-        required: true
-        type: string
 permissions:
   contents: read
   actions: read
 jobs:
-  export:
-    if: github.repository == 'Brooth-C/blaze' && github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  glass:
+    name: Mac native glass / macOS 26
+    runs-on: macos-26
+    timeout-minutes: 20
     steps:
-      - name: Verify the source and export byte-identical archive chunks
+      - name: Verify tested source
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          SOURCE_RUN: ${{ inputs.source_run_id }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-          python - <<'PY'
-          import hashlib,json,os,re,subprocess
-          from pathlib import Path
-          repo=os.environ['GH_REPO'];run=os.environ['SOURCE_RUN'];sha=os.environ['SOURCE_SHA']
-          assert repo=='Brooth-C/blaze' and run.isdigit() and re.fullmatch('[a-f0-9]{40}',sha)
-          def api(path):
-              return json.loads(subprocess.check_output(['gh','api','repos/'+repo+'/'+path],text=True))
-          source=api('actions/runs/'+run)
-          assert source['head_branch']=='main' and source['head_sha']==sha and source['event']=='push'
-          assert source['status']=='completed' and source['conclusion'] in ('success','failure')
-          assert api('actions/workflows/'+str(source['workflow_id']))['path']=='.github/workflows/macos-app.yml'
-          required=['Mac updater ABI / macOS 26','Mac DSP reference parity / macOS 26','Mac YouTube search / macOS 26','Native piano conversion / original checkpoint parity','Mac app / arm64','Mac native glass / macOS 26']
-          jobs={j['name']:j['conclusion'] for j in api('actions/runs/'+run+'/jobs?per_page=100')['jobs']}
-          assert all(jobs.get(name)=='success' for name in required),jobs
-          failed={name for name,state in jobs.items() if state=='failure'}
-          assert failed.issubset({'Publish tested Mac app'}),'A validation job failed: '+repr(failed)
-          subprocess.run(['gh','run','download',run,'--repo',repo,'--name','Blaze-Mac-arm64','--dir','input'],check=True)
-          archive=Path('input/Blaze-Mac-arm64.zip');out=Path('export');out.mkdir()
-          total=hashlib.sha256();parts=[];count=0;size=0
-          with archive.open('rb') as incoming:
-              while True:
-                  first=incoming.read(8*1024**2)
-                  if not first:break
-                  assert count<4,'Archive exceeds this export workflow capacity'
-                  name=f'part-{count:02d}';part_hash=hashlib.sha256();part_size=0
-                  with (out/name).open('wb') as target:
-                      block=first
-                      while block:
-                          target.write(block);total.update(block);part_hash.update(block)
-                          size+=len(block);part_size+=len(block)
-                          if part_size==384*1024**2:break
-                          block=incoming.read(min(8*1024**2,384*1024**2-part_size))
-                  parts.append({'name':name,'bytes':part_size,'sha256':part_hash.hexdigest()});count+=1
-          manifest={'source_run_id':int(run),'source_sha':sha,'bytes':size,'sha256':total.hexdigest(),'parts':parts}
-          (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
-          print(json.dumps(manifest))
-          PY
-      - uses: actions/upload-artifact@v7.0.2
+          gh api repos/Brooth-C/blaze/actions/runs/48754968935 | jq -e '.head_sha=="88b19450b35d26d144b54c4013ccb87a7557c6a3"'
+          gh api repos/Brooth-C/blaze/actions/jobs/149881716921 | jq -e '.run_id==48754968935 and .name=="Mac app / arm64" and .conclusion=="success"'
+      - uses: actions/checkout@v7.0.1
         with:
-          name: Blaze-operator-part-00
-          compression-level: 0
-          path: |
-            export/part-00
-            export/manifest.json
-      - uses: actions/upload-artifact@v7.0.2
+          ref: 88b19450b35d26d144b54c4013ccb87a7557c6a3
+      - uses: actions/setup-python@v7.0.0
         with:
-          name: Blaze-operator-part-01
-          compression-level: 0
-          path: export/part-01
-      - uses: actions/upload-artifact@v7.0.2
+          python-version: '3.12.10'
+      - name: Install pinned native bridge
+        run: python -m pip install pyobjc-core==12.2.2 pyobjc-framework-Cocoa==12.2.2 pyobjc-framework-WebKit==12.2.2 numpy==1.26.4 onnxruntime==1.31.0 rich==14.2.0 Pillow==11.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
-          name: Blaze-operator-part-02
-          compression-level: 0
-          path: export/part-02
+          name: Blaze-Mac-arm64
+          path: build/mac26-artifact
+          github-token: ${{ github.token }}
+          run-id: 48754968935
+      - name: Prepare the actual packaged app on macOS 26
+        run: |
+          ditto -x -k build/mac26-artifact/Blaze-Mac-arm64.zip build/mac26-app
+          mkdir -p build/glass
+          otool -l build/mac26-app/Blaze.app/Contents/MacOS/Blaze > build/glass/packaged-sdk-linkage.txt
+      - name: Verify live search through the packaged downloader
+        run: python tests/Blaze-Mac-Search-Live.py --tools build/mac26-app/Blaze.app/Contents/Resources/bin --output build/glass/live-search.json
+      - name: Exercise the actual packaged app on macOS 26
+        run: |
+          if xcrun swift -framework Metal -e 'import Metal; import Darwin; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
+            export BLAZE_PIANO_BACKEND=mlx
+          else
+            export BLAZE_PIANO_BACKEND=onnx
+          fi
+          python tests/Blaze-Mac-Package-Tests.py --app build/mac26-app/Blaze.app --work build/glass/packaged --arch arm64
+        # Keep ONNX work finite on virtual Core ML; exercise bundled Metal/JIT
+        # inference whenever the runner exposes a Metal device.
+        env:
+          BLAZE_STEM_BACKEND: cpu
+      - name: Exercise real glass and navigation in light and dark appearances
+        run: |
+          defaults write com.apple.universalaccess reduceTransparency -bool false
+          defaults write com.apple.universalaccess increaseContrast -bool false
+          python tests/Blaze-Mac-Glass-Native.py --appearance light --expect-standard-material --output build/glass/light
+          python tests/Blaze-Mac-Glass-Native.py --appearance dark --expect-standard-material --output build/glass/dark
+      - name: Exercise system accessibility material adaptation
+        run: |
+          defaults write com.apple.universalaccess reduceTransparency -bool true
+          defaults write com.apple.universalaccess increaseContrast -bool true
+          python tests/Blaze-Mac-Glass-Native.py --appearance light --expect-reduced-transparency --expect-increased-contrast --output build/glass/accessibility
+      - name: Restore runner accessibility preferences
+        if: always()
+        run: |
+          defaults delete com.apple.universalaccess reduceTransparency || true
+          defaults delete com.apple.universalaccess increaseContrast || true
       - uses: actions/upload-artifact@v7.0.2
-        if: hashFiles('export/part-03') != ''
+        if: always()
         with:
-          name: Blaze-operator-part-03
-          compression-level: 0
-          path: export/part-03
+          name: Blaze-Mac-native-glass-checks
+          path: build/glass/
