@@ -1,6 +1,7 @@
 """Real Studio worker/store lifecycle with deterministic controlled inference."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -93,6 +94,35 @@ class AnalysisJobsTests(unittest.TestCase):
             factory.assert_not_called()
         self.assertEqual(self.studio.state['analysisTask']['status'], 'done')
         self.assertEqual(self.studio.state['result']['chords'][0]['chord'], 'D:min')
+
+    def test_repeat_uses_saved_result_without_copying_audio_but_clear_cache_requires_new_copy(self):
+        with patch('music_studio.server.ModelBundle', return_value=BUNDLE), \
+                patch('music_studio.server.Analyzer', self.controlled()):
+            self.start()
+            self.finish()
+            self.studio.store.edit(self.studio.state['result'], 0, 'D:min')
+            with patch('music_studio.server.shutil.disk_usage', side_effect=AssertionError('Unexpected audio copy')):
+                self.studio.analyze('powerful')
+                self.studio.worker.join(3)
+            self.assertEqual(self.studio.state['analysisTask']['status'], 'done')
+            self.assertEqual(self.studio.state['result']['chords'][0]['chord'], 'D:min')
+            self.studio.store.clear_cache()
+            self.start()
+            self.assertEqual(next(self.studio.incoming.glob('.analysis-*')).read_bytes(), self.source.read_bytes())
+            self.finish()
+
+    def test_same_size_rewrite_with_restored_mtime_reads_new_bytes(self):
+        with patch('music_studio.server.ModelBundle', return_value=BUNDLE), \
+                patch('music_studio.server.Analyzer', self.controlled()):
+            self.start()
+            self.finish()
+            before = self.source.stat()
+            self.source.write_bytes(b'replaced bytes')
+            os.utime(self.source, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(self.source.stat().st_size, before.st_size)
+            self.start()
+            self.finish()
+            self.assertEqual(self.studio.state['result']['source_sha256'], hashlib.sha256(b'replaced bytes').hexdigest())
 
     def test_changed_source_does_not_reuse_saved_result(self):
         self.studio.store.save(result_for(self.source))

@@ -20,7 +20,7 @@ import tarfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = 'de0412b18618e16742563cbc2740a229f4da59aa'  # stable 0.19.6
+BASELINE = 'd0134508371e0957ad09d47325e75e1e9c15881d'  # stable 0.19.8
 
 
 def canonical_result(result):

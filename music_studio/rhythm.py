@@ -17,7 +17,6 @@ class MelAccumulator:
     def __init__(self,window,filters):
         self.window,self.filters=window,filters
         self.buffer=np.empty(0,dtype=np.float32)
-        self.tail=np.empty(0,dtype=np.float32)
         self.features=[]
         self.samples=0
         self.initial=True
@@ -26,8 +25,8 @@ class MelAccumulator:
     def feed(self,pcm):
         pcm=np.asarray(pcm,dtype=np.float32)
         self.samples+=len(pcm)
-        self.audible |= float(np.max(np.abs(pcm),initial=0))>1e-5
-        self.tail=np.concatenate((self.tail,pcm))[-513:].copy()
+        if not self.audible:
+            self.audible = float(np.max(np.abs(pcm), initial=0)) > 1e-5
         self.buffer=np.concatenate((self.buffer,pcm))
         if self.initial:
             if len(self.buffer)<513:return
@@ -38,13 +37,19 @@ class MelAccumulator:
     def _extract(self):
         if len(self.buffer)<1024:return
         windows=np.lib.stride_tricks.sliding_window_view(self.buffer,1024)[::441]
-        magnitude=(np.abs(np.fft.rfft(windows*self.window,axis=1))/32).astype(np.float32)
-        self.features.append(np.log1p(1000*(magnitude@self.filters)).astype(np.float32))
+        magnitude = np.abs(np.fft.rfft(windows * self.window, axis=1))
+        magnitude /= 32
+        mel = magnitude.astype(np.float32) @ self.filters
+        mel *= 1000
+        np.log1p(mel, out=mel)
+        self.features.append(mel.astype(np.float32, copy=False))
         self.buffer=self.buffer[len(windows)*441:].copy()
 
     def finish(self):
         if self.initial:return np.empty((0,128),dtype=np.float32)
-        self.buffer=np.concatenate((self.buffer,self.tail[-2::-1]))
+        # The unused overlap holds at least 583 samples after extraction
+        # (1024 - 441), including the 513 needed to reflect the right edge.
+        self.buffer=np.concatenate((self.buffer,self.buffer[-2:-514:-1]))
         self._extract()
         result=np.concatenate(self.features) if self.features else np.empty((0,128),dtype=np.float32)
         self.features.clear()
@@ -101,7 +106,7 @@ class RhythmDetector:
             self.network=self.runtime.session(self._asset('network'),options,self.manifest['network']['sha256'],
                                               free_dimensions=dimensions)
             self.network_frames=frames
-        return self.network.run(None,{'spect':chunk[None].astype(np.float32)})
+        return self.network.run(None, {'spect': np.asarray(chunk, dtype=np.float32)[None]})
 
     def _asset(self,key):
         metadata=self.manifest[key];name=metadata['file']
@@ -123,7 +128,10 @@ class RhythmDetector:
         for number,start in enumerate(starts):
             check();progress(f'Finding beats and meter locally · {number+1} / {len(starts)}')
             chunk=spect[max(start,0):min(start+1500,size)]
-            chunk=np.pad(chunk,((max(0,-start),max(0,min(6,start+1500-size))),(0,0)))
+            left = max(0, -start)
+            right = max(0, min(6, start + 1500 - size))
+            if left or right:
+                chunk = np.pad(chunk, ((left, right), (0, 0)))
             outputs=self._predict(chunk)
             a,b=start+6,start+len(chunk)-6
             unused=~filled[a:b]

@@ -179,6 +179,11 @@ class Studio:
             source_key = self.source_identity(source, input_stat)
             pinned = (self.incoming / ('.analysis-' + uuid.uuid4().hex + source.suffix)
                       if self.presentation == 'mac' else None)
+            # This is only a hint to defer the private copy. The cache lookup
+            # always uses a fresh digest from the open file, even on volumes
+            # where in-place rewrites can have indistinguishable timestamps.
+            known_result = self.analysis_results.get(source_key)
+            defer_copy = pinned is not None and known_result is not None and known_result.get('analysis_stage') != 'chords'
             cancel = threading.Event()
             self.analysis_cancel = cancel
             task = {'sourceName': name, 'sourceRevision': self.source_revision, 'status': 'running',
@@ -241,11 +246,11 @@ class Studio:
                         self.state['progress'] = 'Chords ready · Finding rhythm: ' + name
                         self._notify_analysis()
 
-                try:
+                def prepare_recording(copy_to):
                     check()
                     digest = hashlib.sha256()
                     progress('Preparing recording…')
-                    with stream, (pinned.open('xb') if pinned else nullcontext(None)) as copied:
+                    with (copy_to.open('xb') if copy_to else nullcontext(None)) as copied:
                         total = 0
                         reserved_until = 0
                         while block := stream.read(1024 * 1024):
@@ -270,6 +275,10 @@ class Studio:
                         if pinned and (input_stat.st_size, input_stat.st_mtime_ns) != (final_stat.st_size, final_stat.st_mtime_ns):
                             raise ValueError('The recording changed while it was being read. Try analysis again.')
                     check()
+                    return digest.hexdigest()
+
+                try:
+                    checksum = prepare_recording(None if defer_copy else pinned)
                     next_stage('model_verification')
                     candidate = (os.environ.get('BLAZE_EXPERIMENTAL_CHORDMINI_DIR')
                                  if self.presentation == 'mac' and selected == 'powerful' else None)
@@ -282,13 +291,19 @@ class Studio:
                     next_stage('cache_lookup')
                     progress('Checking saved analysis…')
                     identity = self.store.identity({
-                        'source_sha256': digest.hexdigest(),
+                        'source_sha256': checksum,
                         'engine_version': getattr(bundle, 'engine_version', 'structured1' if bundle.structured else 'overlap1'),
                         'model': {'sha256': bundle.metadata['sha256'],
                                   'frontend_sha256': bundle.manifest['frontend']['sha256']}})
                     with self.lock:
                         task['analysisId'] = identity
                     result = self.store.load(identity)
+                    if result is None and defer_copy:
+                        next_stage('preparation')
+                        stream.seek(0)
+                        if prepare_recording(pinned) != checksum:
+                            raise ValueError('The recording changed. Try analysis again.')
+                    stream.close()
                     cache_hit = result is not None
                     if result is None:
                         next_stage('inference')
@@ -300,7 +315,7 @@ class Studio:
                             stamp = pinned.stat()
                             analyzer.verified_input = (pinned,
                                 (stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns),
-                                digest.hexdigest())
+                                checksum)
                         with self.lock:
                             self.analyzer = analyzer
                         if cancel.is_set():
