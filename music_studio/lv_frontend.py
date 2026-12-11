@@ -73,14 +73,18 @@ def estimate_tuning(y: np.ndarray, work_directory=None, check=lambda: None) -> f
     for _, spectrum in _spectral_blocks(y, 2048, 512, _hann(2048)):
         check()
         spectrum = np.abs(spectrum)
-        # Strict on the left, inclusive on the right: librosa.localmax tie rule.
-        gated = spectrum * (spectrum > .1 * np.max(spectrum, axis=0, keepdims=True))
-        maxima = np.zeros_like(gated, dtype=bool)
-        maxima[1:-1] = (gated[1:-1] > gated[:-2]) & (gated[1:-1] >= gated[2:])
-        maxima[-1] = gated[-1] > gated[-2]
-        frequencies = np.arange(spectrum.shape[0]) * 22050 / 2048
-        maxima &= ((frequencies >= 150) & (frequencies < 4000))[:, None]
+        # A peak must exceed the original full-spectrum threshold. Once it
+        # does, gating either neighbour to zero cannot change the comparison.
+        # Include neighbours just outside the pitch range at both boundaries.
+        first_bin = (150 * 2048 + 22050 - 1) // 22050
+        stop_bin = (4000 * 2048 + 22050 - 1) // 22050
+        band = spectrum[first_bin:stop_bin]
+        threshold = .1 * np.max(spectrum, axis=0, keepdims=True)
+        maxima = ((band > threshold) &
+                  (band > spectrum[first_bin - 1:stop_bin - 1]) &
+                  (band >= spectrum[first_bin + 1:stop_bin + 1]))
         bins, columns = np.nonzero(maxima)
+        bins += first_bin
         # Only accepted interior peaks contribute to tuning. Interpolate those
         # points with the original FP32 arithmetic, rather than every FFT bin.
         # The 150–4000 Hz gate excludes both gradient boundary cases.
@@ -170,21 +174,8 @@ def _basis(sr: float, frequencies: np.ndarray, alpha: np.ndarray,
 
 
 def _projection_rows(filters):
-    # Equal-width sparse rows can share a NumPy reduction without padding or
-    # changing the order in which each row's complex coefficients are added.
-    groups = {}
-    for row, coefficients in enumerate(filters):
-        indices = np.flatnonzero(coefficients)
-        groups.setdefault(len(indices), []).append((row, indices, coefficients[indices]))
-    batches = []
-    for width, group in groups.items():
-        batch_size = min(8, max(1, 131072 // max(1, width * 512)))
-        for start in range(0, len(group), batch_size):
-            batch = group[start:start + batch_size]
-            batches.append((np.asarray([a[0] for a in batch]),
-                            np.stack([a[1] for a in batch]),
-                            np.stack([a[2] for a in batch])[:, :, None]))
-    return batches
+    # The same filter basis is applied to every FFT block in this response.
+    return [np.flatnonzero(coefficients) for coefficients in filters]
 
 
 def _project(filters: np.ndarray, spectrum: np.ndarray, rows=None) -> np.ndarray:
@@ -195,8 +186,9 @@ def _project(filters: np.ndarray, spectrum: np.ndarray, rows=None) -> np.ndarray
     # NumPy summation path, so changing the final block could change rounding.
     output = np.empty((len(filters), spectrum.shape[1]), np.complex64)
     # Use the original row allocation and reduction layout on every platform.
-    for row, coefficients in enumerate(filters):
-        indices = np.flatnonzero(coefficients)
+    if rows is None:
+        rows = _projection_rows(filters)
+    for row, (coefficients, indices) in enumerate(zip(filters, rows)):
         for start in range(0, spectrum.shape[1], 512):
             output[row, start:start + 512] = np.sum(
                 coefficients[indices, None] * spectrum[indices, start:start + 512],

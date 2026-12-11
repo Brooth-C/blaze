@@ -50,6 +50,8 @@ class Studio:
         self.model_directory = models
         self.token = secrets.token_urlsafe(32)
         self.lock = threading.RLock()
+        self.analysis_changed = threading.Condition(self.lock)
+        self.analysis_revision = 0
         self.source = Path(initial).resolve() if initial else None
         self.imported = False
         self.name = self.source.name if self.source else ''
@@ -78,6 +80,25 @@ class Studio:
                 self.appearance = saved['appearance']
         except (OSError, ValueError, TypeError):
             pass
+
+    def _notify_analysis(self):
+        # Called under self.lock after publishing a new selection or job phase.
+        self.analysis_revision += 1
+        self.analysis_changed.notify_all()
+
+    def state_snapshot(self, after=None):
+        """Wait for the next Mac analysis transition, with a progress heartbeat."""
+        with self.analysis_changed:
+            if self.presentation == 'mac' and str(self.analysis_revision) == after and self.state['busy']:
+                self.analysis_changed.wait_for(
+                    lambda: self.closed or str(self.analysis_revision) != after, timeout=.5)
+            # Results are replaced as a unit. The job status is updated in place.
+            state = dict(self.state)
+            if state.get('analysisTask'):
+                state['analysisTask'] = dict(state['analysisTask'])
+            if self.presentation == 'mac':
+                state['analysisRevision'] = self.analysis_revision
+            return state
 
     def open_local_file(self, selected):
         """Select a file returned by a native Open panel, never an HTTP path."""
@@ -128,6 +149,7 @@ class Studio:
                               sourceRevision=self.source_revision, mediaKind=media_kind(source))
             if not self.state['busy']:
                 self.state['progress'] = 'Analysis saved on this device.' if value else 'Ready to analyse offline.'
+            self._notify_analysis()
             return {'name': name, 'sourceRevision': self.source_revision, 'mediaKind': media_kind(source)}
 
     def set_appearance(self, appearance):
@@ -162,6 +184,8 @@ class Studio:
             task = {'sourceName': name, 'sourceRevision': self.source_revision, 'status': 'running',
                     'phase': 'chords', 'chordsReady': False, 'error': None}
             self.state.update(busy=True, progress='Opening the local recognition model…', error=None, analysisTask=task)
+
+            self._notify_analysis()
 
             def check():
                 if cancel.is_set():
@@ -215,6 +239,7 @@ class Studio:
                             self.result_identity = source_key
                             self.state.update(result=preview, error=None)
                         self.state['progress'] = 'Chords ready · Finding rhythm: ' + name
+                        self._notify_analysis()
 
                 try:
                     check()
@@ -342,6 +367,7 @@ class Studio:
                             if current_key == source_key:
                                 self.result_identity = source_key
                                 self.state['result'] = preview_result
+                        self._notify_analysis()
                     if not cancelled and not error and self.practice_sessions is not None:
                         with suppress(OSError, ValueError):
                             self.practice_sessions.remember_analysis(source_key, result)
@@ -359,6 +385,7 @@ class Studio:
                 self.worker = None
                 self.state.update(busy=False, progress='Analysis could not start.')
                 task.update(status='failed', error='The background worker could not start.')
+                self._notify_analysis()
                 raise ValueError('The background worker could not start. Try again.') from None
 
     def cancel_analysis(self):
@@ -370,6 +397,7 @@ class Studio:
     def close(self):
         with self.lock:
             self.closed = True
+            self._notify_analysis()
         self.cancel_analysis()
         if self.waveforms:
             self.waveforms.close()
@@ -617,8 +645,8 @@ def create_server(studio, port=0):
                     self.json({'error': 'This discovery request expired or is unavailable. Try again.'}, 400)
                 return
             if path == '/api/state':
-                with studio.lock:
-                    self.json(studio.state)
+                after = parse_qs(urlsplit(self.path).query).get('afterAnalysis', [None])[0]
+                self.json(studio.state_snapshot(after))
                 return
             if path == '/api/appearance':
                 self.json({'appearance': studio.appearance})

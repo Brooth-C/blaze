@@ -33,6 +33,8 @@ class Recognition:
             'model':{'name':'Controlled','sha256':'controlled','frontend_sha256':'controlled-frontend'},
             'beats':[],'chords':[{'start':0,'end':6,'chord':'C:maj'},{'start':6,'end':6.12,'chord':'G:maj'},{'start':6.12,'end':12,'chord':'C:maj'},{'start':12,'end':30,'chord':'G:maj'}]}
         preview=dict(value,analysis_stage='chords',rhythm_status='pending')
+        while not (root/'show-chords').exists():
+            self.check();time.sleep(.01)
         self.chords_ready(preview)
         progress('Finding beats and meter locally · 1 / 1')
         while not (root/'finish-rhythm').exists():
@@ -78,7 +80,9 @@ async function preview(){
  await page.goto(base);await page.waitForFunction(()=>window.BlazeMacPractice?.snapshot().visible&&window.BlazeMacStudio.snapshot().waveformReady);
  assert.equal(new URL(page.url()).origin,base);assert.match(await page.title(),/Blaze/);
  await page.locator('#practice-play').click();await page.waitForFunction(()=>!document.getElementById('media').paused);
- await page.locator('#practice-analyze').click();await preview();
+ const pendingState=page.waitForRequest(request=>new URL(request.url()).searchParams.has('afterAnalysis'));
+ await page.locator('#practice-analyze').click();
+ await pendingState;fs.writeFileSync(path.join(data,'show-chords'),'ready');await preview();
  assert.equal(await page.locator('#practice-current-chord strong').textContent(),'C');
  assert.equal(await page.evaluate(()=>window.BlazeMacPractice.snapshot().guideMode),'piano');
  // Piano phrasing holds a tiny passing detection, while Detected retains it.

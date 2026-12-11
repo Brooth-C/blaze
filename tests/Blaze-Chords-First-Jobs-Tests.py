@@ -89,6 +89,52 @@ class ChordsFirstJobsTests(unittest.TestCase):
         self.assertFalse(self.studio.state['busy'])
         self.assertEqual(list(self.studio.incoming.glob('.analysis-*')), [])
 
+    def test_waiting_state_request_wakes_on_preview_and_completion(self):
+        permit_preview = threading.Event()
+        self.addCleanup(permit_preview.set)
+        studio = self.studio
+        waiting = threading.Event()
+        wait = studio.analysis_changed.wait
+
+        def observed_wait(timeout):
+            waiting.set()
+            return wait(timeout)
+
+        def next_snapshot(previous, release):
+            received = []
+            waiter = threading.Thread(
+                target=lambda: received.append(studio.state_snapshot(str(previous['analysisRevision']))))
+            waiting.clear()
+            waiter.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+            finally:
+                release.set()
+                waiter.join(2)
+            self.assertFalse(waiter.is_alive())
+            return received[0]
+
+        with patch('music_studio.server.ModelBundle', return_value=BUNDLE), \
+                patch('music_studio.server.Analyzer', self.recognizer(before_preview=lambda: permit_preview.wait(3))), \
+                patch.object(studio.analysis_changed, 'wait', side_effect=observed_wait):
+            studio.analyze('powerful')
+            started = studio.state_snapshot()
+            preview = next_snapshot(started, permit_preview)
+            self.assertEqual(preview['analysisTask']['phase'], 'rhythm')
+            self.assertEqual(preview['result']['chords'][0]['chord'], 'C:maj')
+            # A caller which missed the transition must get the result immediately.
+            waiting.clear()
+            self.assertEqual(studio.state_snapshot(str(started['analysisRevision'])), preview)
+            self.assertFalse(waiting.is_set())
+            final = next_snapshot(preview, self.release)
+            self.assertFalse(final['busy'])
+            self.assertEqual(final['result']['chords'][0]['chord'], 'G:maj')
+            self.assertEqual(preview['analysisTask']['phase'], 'rhythm')
+            # Idle clients can request the current revision without waiting.
+            waiting.clear()
+            self.assertEqual(studio.state_snapshot(str(final['analysisRevision'])), final)
+            self.assertFalse(waiting.is_set())
+
     def test_chords_are_visible_before_rhythm_and_final_reuses_identity(self):
         with patch('music_studio.server.ModelBundle', return_value=BUNDLE), \
                 patch('music_studio.server.Analyzer', self.recognizer()), \
