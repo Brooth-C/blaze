@@ -50,6 +50,8 @@ class Studio:
         self.model_directory = models
         self.token = secrets.token_urlsafe(32)
         self.lock = threading.RLock()
+        self.analysis_changed = threading.Condition(self.lock)
+        self.analysis_revision = 0
         self.source = Path(initial).resolve() if initial else None
         self.imported = False
         self.name = self.source.name if self.source else ''
@@ -72,12 +74,35 @@ class Studio:
         self.state.update(discoveryItem=None, sourceRevision=0, mediaKind=media_kind(self.source))
         self.appearance_path = self.directory / 'appearance.json'
         self.appearance = 'system'
+        self.rhythm_backend = 'default'
         try:
             saved = json.loads(self.appearance_path.read_text(encoding='utf-8'))
             if isinstance(saved, dict) and saved.get('appearance') in ('system', 'light', 'dark'):
                 self.appearance = saved['appearance']
+            if isinstance(saved, dict) and saved.get('rhythmBackend') == 'cpu':
+                self.rhythm_backend = 'cpu'
         except (OSError, ValueError, TypeError):
             pass
+
+    def _notify_analysis(self):
+        # Called under self.lock after publishing a new selection or job phase.
+        self.analysis_revision += 1
+        self.analysis_changed.notify_all()
+
+    def state_snapshot(self, after=None):
+        """Wait for the next Mac analysis transition, with a progress heartbeat."""
+        with self.analysis_changed:
+            if self.presentation == 'mac' and str(self.analysis_revision) == after and self.state['busy']:
+                self.analysis_changed.wait_for(
+                    lambda: self.closed or str(self.analysis_revision) != after, timeout=.5)
+            # Results are replaced as a unit. The job status is updated in place.
+            state = dict(self.state)
+            if state.get('analysisTask'):
+                state['analysisTask'] = dict(state['analysisTask'])
+            if self.presentation == 'mac':
+                state['analysisRevision'] = self.analysis_revision
+                state['rhythmBackend'] = self.rhythm_backend
+            return state
 
     def open_local_file(self, selected):
         """Select a file returned by a native Open panel, never an HTTP path."""
@@ -128,16 +153,34 @@ class Studio:
                               sourceRevision=self.source_revision, mediaKind=media_kind(source))
             if not self.state['busy']:
                 self.state['progress'] = 'Analysis saved on this device.' if value else 'Ready to analyse offline.'
+            self._notify_analysis()
             return {'name': name, 'sourceRevision': self.source_revision, 'mediaKind': media_kind(source)}
 
     def set_appearance(self, appearance):
         if appearance not in ('system', 'light', 'dark'):
             raise ValueError('Choose System, Light, or Dark appearance.')
         with self.lock:
-            temporary = self.appearance_path.with_suffix('.tmp')
-            temporary.write_text(json.dumps({'appearance': appearance}), encoding='utf-8')
+            self._save_preferences(appearance, self.rhythm_backend)
+
+    def set_rhythm_backend(self, backend):
+        if self.presentation != 'mac' or backend not in ('default', 'cpu'):
+            raise ValueError('Choose a supported Mac rhythm processor.')
+        with self.lock:
+            self._save_preferences(self.appearance, backend)
+
+    def _save_preferences(self, appearance, rhythm_backend):
+        temporary = self.appearance_path.with_suffix('.tmp')
+        preferences = {'appearance': appearance}
+        if rhythm_backend != 'default':
+            preferences['rhythmBackend'] = rhythm_backend
+        try:
+            temporary.write_text(json.dumps(preferences), encoding='utf-8')
             temporary.replace(self.appearance_path)
-            self.appearance = appearance
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            raise
+        self.appearance = appearance
+        self.rhythm_backend = rhythm_backend
 
     def analyze(self, selected):
         if selected not in ('major_minor', 'extended', 'refined', 'powerful'):
@@ -152,16 +195,24 @@ class Studio:
             # Opening the file pins its bytes even if a browser import is later
             # unlinked. Copying and hashing happen on the worker, never in a UI handler.
             source, name = self.source, self.name
+            rhythm_backend = self.rhythm_backend if self.presentation == 'mac' else 'default'
             stream = source.open('rb')
             input_stat = os.fstat(stream.fileno())
             source_key = self.source_identity(source, input_stat)
             pinned = (self.incoming / ('.analysis-' + uuid.uuid4().hex + source.suffix)
                       if self.presentation == 'mac' else None)
+            # This is only a hint to defer the private copy. The cache lookup
+            # always uses a fresh digest from the open file, even on volumes
+            # where in-place rewrites can have indistinguishable timestamps.
+            known_result = self.analysis_results.get(source_key)
+            defer_copy = pinned is not None and known_result is not None and known_result.get('analysis_stage') != 'chords'
             cancel = threading.Event()
             self.analysis_cancel = cancel
             task = {'sourceName': name, 'sourceRevision': self.source_revision, 'status': 'running',
                     'phase': 'chords', 'chordsReady': False, 'error': None}
             self.state.update(busy=True, progress='Opening the local recognition model…', error=None, analysisTask=task)
+
+            self._notify_analysis()
 
             def check():
                 if cancel.is_set():
@@ -215,12 +266,13 @@ class Studio:
                             self.result_identity = source_key
                             self.state.update(result=preview, error=None)
                         self.state['progress'] = 'Chords ready · Finding rhythm: ' + name
+                        self._notify_analysis()
 
-                try:
+                def prepare_recording(copy_to):
                     check()
                     digest = hashlib.sha256()
                     progress('Preparing recording…')
-                    with stream, (pinned.open('xb') if pinned else nullcontext(None)) as copied:
+                    with (copy_to.open('xb') if copy_to else nullcontext(None)) as copied:
                         total = 0
                         reserved_until = 0
                         while block := stream.read(1024 * 1024):
@@ -245,6 +297,10 @@ class Studio:
                         if pinned and (input_stat.st_size, input_stat.st_mtime_ns) != (final_stat.st_size, final_stat.st_mtime_ns):
                             raise ValueError('The recording changed while it was being read. Try analysis again.')
                     check()
+                    return digest.hexdigest()
+
+                try:
+                    checksum = prepare_recording(None if defer_copy else pinned)
                     next_stage('model_verification')
                     candidate = (os.environ.get('BLAZE_EXPERIMENTAL_CHORDMINI_DIR')
                                  if self.presentation == 'mac' and selected == 'powerful' else None)
@@ -257,25 +313,33 @@ class Studio:
                     next_stage('cache_lookup')
                     progress('Checking saved analysis…')
                     identity = self.store.identity({
-                        'source_sha256': digest.hexdigest(),
+                        'source_sha256': checksum,
                         'engine_version': getattr(bundle, 'engine_version', 'structured1' if bundle.structured else 'overlap1'),
                         'model': {'sha256': bundle.metadata['sha256'],
                                   'frontend_sha256': bundle.manifest['frontend']['sha256']}})
                     with self.lock:
                         task['analysisId'] = identity
                     result = self.store.load(identity)
+                    if result is None and defer_copy:
+                        next_stage('preparation')
+                        stream.seek(0)
+                        if prepare_recording(pinned) != checksum:
+                            raise ValueError('The recording changed. Try analysis again.')
+                    stream.close()
                     cache_hit = result is not None
                     if result is None:
                         next_stage('inference')
                         analyzer = (ChordMiniAnalyzer if candidate else Analyzer)(bundle, self.ffmpeg)
                         if self.presentation == 'mac' and not candidate:
                             analyzer.chords_ready = publish_chords
+                            if rhythm_backend == 'cpu':
+                                analyzer.rhythm_backend = 'cpu'
                         if pinned:
                             # This private copy was hashed while being written above.
                             stamp = pinned.stat()
                             analyzer.verified_input = (pinned,
                                 (stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns),
-                                digest.hexdigest())
+                                checksum)
                         with self.lock:
                             self.analyzer = analyzer
                         if cancel.is_set():
@@ -342,6 +406,7 @@ class Studio:
                             if current_key == source_key:
                                 self.result_identity = source_key
                                 self.state['result'] = preview_result
+                        self._notify_analysis()
                     if not cancelled and not error and self.practice_sessions is not None:
                         with suppress(OSError, ValueError):
                             self.practice_sessions.remember_analysis(source_key, result)
@@ -359,6 +424,7 @@ class Studio:
                 self.worker = None
                 self.state.update(busy=False, progress='Analysis could not start.')
                 task.update(status='failed', error='The background worker could not start.')
+                self._notify_analysis()
                 raise ValueError('The background worker could not start. Try again.') from None
 
     def cancel_analysis(self):
@@ -370,6 +436,7 @@ class Studio:
     def close(self):
         with self.lock:
             self.closed = True
+            self._notify_analysis()
         self.cancel_analysis()
         if self.waveforms:
             self.waveforms.close()
@@ -617,8 +684,8 @@ def create_server(studio, port=0):
                     self.json({'error': 'This discovery request expired or is unavailable. Try again.'}, 400)
                 return
             if path == '/api/state':
-                with studio.lock:
-                    self.json(studio.state)
+                after = parse_qs(urlsplit(self.path).query).get('afterAnalysis', [None])[0]
+                self.json(studio.state_snapshot(after))
                 return
             if path == '/api/appearance':
                 self.json({'appearance': studio.appearance})
@@ -790,6 +857,11 @@ def create_server(studio, port=0):
                     else:
                         self.json({'error': 'Not found.'}, 404)
                     return
+                if path == '/api/rhythm-backend' and studio.presentation == 'mac':
+                    backend = body.get('backend')
+                    studio.set_rhythm_backend(backend)
+                    self.json({'rhythmBackend': backend})
+                    return
                 if path == '/api/appearance':
                     studio.set_appearance(body.get('appearance'))
                     self.json({'appearance': studio.appearance})
@@ -818,7 +890,14 @@ def create_server(studio, port=0):
                     else:
                         raise ValueError('Unknown download action.')
                 elif path == '/api/analyze':
-                    studio.analyze(body.get('model', 'powerful'))
+                    # A selection can change while a settings save or the
+                    # request is in flight. Validate and pin under one lock.
+                    with studio.lock:
+                        if studio.presentation == 'mac' and 'sourceRevision' in body:
+                            revision = body['sourceRevision']
+                            if type(revision) is not int or revision != studio.source_revision:
+                                raise ValueError('The recording changed. Start analysis again.')
+                        studio.analyze(body.get('model', 'powerful'))
                 elif path == '/api/cancel':
                     studio.cancel_analysis()
                 elif path == '/api/edit':

@@ -107,7 +107,13 @@ def istft_bands_last(
     """[(F*C), T, 2] float -> [C, length] real. Inverse of `stft_bands_last`."""
     n_freqs = spec.shape[0] // channels
     per_channel = spec.reshape(n_freqs, channels, spec.shape[1], 2).transpose(1, 0, 2, 3)
-    complex_spec = per_channel[..., 0] + 1j * per_channel[..., 1]
+    # The models already emit adjacent native float32 real/imaginary pairs.
+    # Borrow those bytes directly during reconstruction to avoid allocating a
+    # second full complex spectrogram while separation and chords run together.
+    if per_channel.dtype == np.float32 and per_channel.strides[-1] == per_channel.itemsize:
+        complex_spec = per_channel.view(np.complex64)[..., 0]
+    else:
+        complex_spec = per_channel[..., 0] + 1j * per_channel[..., 1]
     return np.stack(
         [istft(complex_spec[c], n_fft, hop_length, length) for c in range(channels)]
     )

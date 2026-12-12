@@ -5,6 +5,8 @@ checksum-verified ONNX files are used. Acoustic support is not calibrated.
 """
 from pathlib import Path
 import hashlib,json,tempfile
+import os
+import sys
 import numpy as np
 from .lv_frontend import PortableLVFrontend
 from .evidence import grouped_candidates
@@ -43,40 +45,53 @@ def silence_mask(pcm,times,check=lambda:None):
 def observation_scores(priors,columns,baseline_frames,heads,components,start,end):
     """Log each distinct component once before expanding the chord vocabulary."""
     prior=1.2*np.log(np.maximum(priors[baseline_frames[start:end]],1e-7))
-    score=prior[:,columns]
+    # Many labels share a component. Gather contiguous frame vectors for each
+    # label, then pack rows for the decoder after all six additions.
+    score=np.ascontiguousarray(prior.T)[columns]
     for k,head in enumerate(heads):
         weight=1.0 if k==0 else .65
         values=weight*np.log(np.maximum(head[start:end],1e-7))
-        score+=values[:,components[:,k]]
-    # Advanced indexing above creates column-major storage. Viterbi consumes
-    # one complete row at a time; pack only after all arithmetic so scores and
-    # their summation order remain exact, with a bounded 128-frame copy.
-    return np.ascontiguousarray(score)
+        score+=np.ascontiguousarray(values.T)[components[:,k]]
+    return np.ascontiguousarray(score.T)
+
+
+def _sequence_step(row,top,previous,scores,penalty,lookup,ranks):
+    """Reference beam update, also used for ambiguous native sort ties."""
+    # -2 is outside the beam and -1 is a newly suggested label. Scanning
+    # the workspace emits the same sorted union used to break score ties.
+    lookup[top]=-1
+    lookup[previous]=ranks[:len(previous)]
+    ids=np.flatnonzero(lookup>=-1).astype(np.int32)
+    if not len(previous):
+        values=row[ids].astype(np.float64);parents=np.full(len(ids),-1,dtype=np.int16)
+    else:
+        best=int(np.argmax(scores));changed=scores[best]-penalty
+        stay=lookup[ids];stay_scores=scores[np.maximum(stay,0)]
+        keep=(stay>=0)&(stay_scores>=changed)
+        parents=np.where(keep,stay,best).astype(np.int16)
+        values=np.where(keep,stay_scores,changed)+row[ids]
+    lookup[ids]=-2
+    retained=np.argsort(values)[-len(ranks):]
+    scores=values[retained]
+    scores-=scores.max()
+    return ids[retained],scores,parents[retained]
 
 
 def sequence_decode(emissions,penalties,beam=20,check=lambda:None,preselected=False):
     """Beam Viterbi with soft change costs; every frame may change chord."""
     history=[];previous=np.empty(0,dtype=np.int32);scores=np.empty(0,dtype=np.float64)
+    lookup=np.empty(0,dtype=np.int32)
+    ranks=np.arange(beam,dtype=np.int32)
     for t,emission in enumerate(emissions):
         if t%256==0:check()
         if preselected:row,top=emission
         else:
             row=emission
             top=np.argpartition(row,-min(beam,len(row)))[-beam:]
-        ids=np.unique(np.concatenate((top,previous))).astype(np.int32)
-        if not len(previous):
-            values=row[ids].astype(np.float64);parents=np.full(len(ids),-1,dtype=np.int16)
-        else:
-            best=int(np.argmax(scores));changed=scores[best]-penalties[t]
-            lookup=np.full(len(row),-1,dtype=np.int32)
-            lookup[previous]=np.arange(len(previous),dtype=np.int32)
-            stay=lookup[ids];stay_scores=scores[np.maximum(stay,0)]
-            keep=(stay>=0)&(stay_scores>=changed)
-            parents=np.where(keep,stay,best).astype(np.int16)
-            values=np.where(keep,stay_scores,changed)+row[ids]
-        retained=np.argsort(values)[-beam:];previous=ids[retained];scores=values[retained]
-        # Advanced indexing owns these arrays; later frames never mutate them.
-        scores-=scores.max();history.append((previous,parents[retained]))
+        if len(lookup)!=len(row):
+            lookup=np.full(len(row),-2,dtype=np.int32)
+        previous,scores,parents=_sequence_step(row,top,previous,scores,penalties[t],lookup,ranks)
+        history.append((previous,parents))
     if not history:return np.empty(0,dtype=np.int32)
     cursor=int(np.argmax(scores));path=np.empty(len(history),dtype=np.int32)
     for t in range(len(history)-1,-1,-1):
@@ -241,7 +256,7 @@ class StructuredRecognizer:
             a=np.asarray(beats)[np.clip(positions,0,len(beats)-1)];b=np.asarray(beats)[np.clip(positions-1,0,len(beats)-1)]
             penalties[np.minimum(np.abs(times-a),np.abs(times-b))<.07]=1.8
         beam=20
-        def observations():
+        def observation_blocks():
             for start in range(0,count,128):
                 end=min(count,start+128)
                 score=observation_scores(priors,prior_columns,baseline_frames,heads,self.components,start,end)
@@ -250,33 +265,54 @@ class StructuredRecognizer:
                 # Partition the same independent rows in one bounded call.
                 # Keep only the beam columns; do not retain full-song logits.
                 tops=np.argpartition(score,-min(beam,score.shape[1]),axis=1)[:,-beam:].copy()
-                for n in range(start,end):
-                    row=score[n-start]
-                    yield row,tops[n-start]
-        chosen=sequence_decode(observations(),penalties,beam=beam,check=check,preselected=True)
+                yield score,tops
+
+        # The portable Android package shares this file without the Mac library.
+        use_native = False
+        if sys.platform == 'darwin' or os.environ.get('BLAZE_REQUIRE_NATIVE_CHORDS') == '1':
+            from . import native_chords
+            use_native = priors.dtype == np.float32 and native_chords.available()
+        if use_native:
+            chosen = native_chords.decode_blocks(observation_blocks(), penalties, check)
+        else:
+            observations = (pair for scores, tops in observation_blocks() for pair in zip(scores, tops))
+            chosen = sequence_decode(observations, penalties, beam=beam, check=check, preselected=True)
         bass_frames=np.minimum(np.arange(len(baseline))*4,len(heads[1])-1)
         base_names,base_confidence,base_margins=grouped_candidates(baseline,baseline_labels,heads[1][bass_frames])
+        # A selected label repeats across many frames. Resolve its spelling and
+        # active extension heads once per vocabulary entry, outside the hot loop.
+        label_info=[]
+        for label,components in zip(self.labels,self.components):
+            root,_,quality=label.split('/',1)[0].partition(':')
+            suffix=tuple((head,int(column)) for head,column in enumerate(components[2:],2) if column>0)
+            label_info.append((root,PARENT.get(quality,quality),suffix))
+        base_spelling={label:label.split(':') for label in set(base_names) if label not in ('X','N')}
         frames=[]
         for t,index in enumerate(chosen):
             label=self.labels[index];support=float(heads[0][t,self.components[index,0]])
             frame=int(baseline_frames[t]);base_score=float(base_confidence[frame]);base_label=base_names[frame]
             base_reliable=base_label not in ('X','N') and base_score>=.35 and base_margins[frame]>=.04
-            candidate_quality=label.split('/')[0].split(':')[-1]
-            agrees=label!='N' and base_reliable and label.split(':')[0]==base_label.split(':')[0] and PARENT.get(candidate_quality,candidate_quality)==base_label.split(':')[-1]
+            root,parent,suffix=label_info[index]
+            base_parts=base_spelling.get(base_label)
+            same_root=base_reliable and root==base_parts[0]
+            agrees=label!='N' and same_root and parent==base_parts[-1]
             if not silent[t] and label!='N':
                 # Extensions need positive acoustic support from their output head.
-                suffix=self.components[index,2:]
-                supported=all(heads[k+2][t,c]>=.35 or (k==0 and agrees) for k,c in enumerate(suffix) if c>0)
+                supported=all(heads[head][t,column]>=.35 or (head==2 and agrees) for head,column in suffix)
                 if (support<.20 and not agrees) or not supported:label='X'
-            # Preserve a strong, supported baseline decision when the component
-            # model is weak. An acoustically supported richer label can enrich
-            # a simpler chord of the same root instead of being flattened.
             if not silent[t] and base_reliable:
-                known=label not in ('X','N')
-                extra=[float(heads[k+2][t,c]) for k,c in enumerate(self.components[index,2:]) if k>0 and c>0]
-                enrich=known and label.split(':')[0]==base_label.split(':')[0] and self.components[index,2:].any() and (support>=.55 or (agrees and extra and min(extra)>=.6))
-                if label in ('X','N') or (base_score>=.55 and label!=base_label and not enrich):
+                if label in ('X','N'):
                     label,support=base_label,base_score
+                elif base_score>=.55 and label!=base_label:
+                    # Only gather extension scores when they can change this decision.
+                    enrich=False
+                    if same_root and suffix:
+                        if support>=.55:
+                            enrich=True
+                        elif agrees:
+                            extra=[float(heads[head][t,column]) for head,column in suffix if head>2]
+                            enrich=bool(extra) and min(extra)>=.6
+                    if not enrich:label,support=base_label,base_score
             frames.append({'start':float(times[t]),'end':min(duration,float((t+1)*512/22050)),
                            'chord':'N' if silent[t] else label,'model_score':0.0 if silent[t] else support,'edited':False})
         return stabilize_equivalent_names(frames)

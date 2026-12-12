@@ -1,8 +1,8 @@
 """Benchmark the complete app recognition worker using original production models.
 
 Each sample starts a new process and app-data directory, so result-cache hits
-cannot replace recognition. Core ML disk caches are isolated between released
-and current code; fallback-thread candidates reuse the current compiled graphs.
+cannot replace recognition. Released, current and CPU rhythm runs have
+isolated Core ML caches. Optional thread tests reuse the current graphs.
 No runtime policy is changed by this experiment.
 """
 import argparse
@@ -20,7 +20,7 @@ import tarfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = 'de0412b18618e16742563cbc2740a229f4da59aa'  # stable 0.19.6
+BASELINE = 'd0134508371e0957ad09d47325e75e1e9c15881d'  # stable 0.19.8
 
 
 def canonical_result(result):
@@ -46,6 +46,25 @@ def compare_results(actual, expected):
             'timeline_and_metadata_exact': left == right,
             'score_availability_exact': availability,
             'max_score_abs_error': max(errors, default=0.)}
+
+
+def verify_routing(records, result, backend, cpu_rhythm):
+    """Check actual session registrations separately from requested settings."""
+    rhythm_sha = result.get('rhythm_model_sha256')
+    frontend_sha = result['model']['frontend_sha256']
+    seen = set()
+    for record in records:
+        sha = record['model_sha256']
+        stage = 'rhythm' if sha == rhythm_sha else 'frontend' if sha == frontend_sha else 'chords'
+        seen.add(stage)
+        expected = 'cpu' if stage == 'frontend' or (stage == 'rhythm' and cpu_rhythm) else backend
+        providers = record['registered_providers']
+        registered = (providers == ['CPUExecutionProvider'] if expected == 'cpu'
+                      else 'CoreMLExecutionProvider' in providers)
+        if not registered or record['requested_backend'] != expected:
+            raise RuntimeError(f'Unexpected {stage} session for {expected}: {providers}')
+    if cpu_rhythm and 'rhythm' not in seen:
+        raise RuntimeError('The comparison clip must be long and loud enough to run rhythm inference.')
 
 
 def worker(args):
@@ -80,6 +99,8 @@ def worker(args):
         with contextlib.redirect_stdout(captured):
             studio = Studio(args.output / 'app-data', args.ffmpeg, args.source, args.models)
             studio.presentation = 'mac'
+            if args.cpu_rhythm:
+                studio.set_rhythm_backend('cpu')
             studio.analyze('powerful')
             studio.worker.join(1200)
             if studio.worker.is_alive():
@@ -98,6 +119,7 @@ def worker(args):
                 if line.startswith(prefix):
                     stages[name] = json.loads(line[len(prefix):])
         records = [record for runtime in runtimes for record in runtime.records]
+        verify_routing(records, result, args.backend, args.cpu_rhythm)
         entry = {'total_seconds': elapsed, 'duration_seconds': result['duration'],
                  'first_chords_seconds': stages.get('worker', {}).get('first_chords_seconds', elapsed),
                  'result_sha256': hashlib.sha256(encoded).hexdigest(), 'stages': stages,
@@ -128,6 +150,9 @@ def main():
     parser.add_argument('--ffmpeg', required=True)
     parser.add_argument('--backend', choices=('coreml', 'cpu'), default='coreml')
     parser.add_argument('--runs', type=int, default=2, help='Warm runs after the first invocation')
+    parser.add_argument('--compare-threads', action='store_true',
+                        help='Compare fallback thread counts instead of the CPU rhythm setting.')
+    parser.add_argument('--cpu-rhythm', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--code-root', type=Path, default=ROOT, help=argparse.SUPPRESS)
     parser.add_argument('--cache', type=Path, help=argparse.SUPPRESS)
@@ -150,8 +175,10 @@ def main():
     released = args.output / 'released-source'
     snapshot(released)
     variants = [('released', released, 0, 'released'), ('current', ROOT, 0, 'current')]
-    if args.backend == 'coreml':
+    if args.backend == 'coreml' and args.compare_threads:
         variants += [('threads2', ROOT, 2, 'current'), ('threads4', ROOT, 4, 'current')]
+    elif args.backend == 'coreml':
+        variants.append(('cpu-rhythm', ROOT, 0, 'cpu-rhythm'))
     report = {'backend': args.backend, 'baseline_commit': BASELINE, 'macos': platform.mac_ver()[0], 'runs': [],
               'notes': ['Total app worker time includes input copying, model verification, inference and saving.',
                         'Every sample bypasses result reuse using new app data.',
@@ -168,6 +195,8 @@ def main():
                            '--models', str(args.models), '--output', str(out), '--ffmpeg', args.ffmpeg,
                            '--code-root', str(code), '--cache', str(args.output / 'cache' / cache),
                            '--threads', str(threads), '--backend', args.backend]
+                if name == 'cpu-rhythm':
+                    command.append('--cpu-rhythm')
                 process = subprocess.run(command, capture_output=True, text=True, timeout=1250)
                 (args.output / (name + '-' + str(repeat) + '.log')).write_text(process.stdout + process.stderr)
                 if process.returncode:
@@ -178,7 +207,7 @@ def main():
                     reference = encoded
                 value['result_comparison'] = compare_results(encoded, reference)
                 value.update(variant=name, repeat=repeat, output_exact=encoded == reference,
-                             cache_state=('cold' if repeat == 0 and name in ('released', 'current') else
+                             cache_state=('cold' if repeat == 0 and name == cache else
                                           'first_with_reused_cache' if repeat == 0 else 'warm'))
                 report['runs'].append(value)
                 print('BLAZE_FULL_CHORD ' + json.dumps(value), flush=True)

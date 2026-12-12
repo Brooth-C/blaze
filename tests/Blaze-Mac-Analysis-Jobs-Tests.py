@@ -1,6 +1,7 @@
 """Real Studio worker/store lifecycle with deterministic controlled inference."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -81,6 +82,58 @@ class AnalysisJobsTests(unittest.TestCase):
         self.assertIsNone(self.studio.analyzer)
         self.assertEqual(list(self.studio.incoming.glob('.analysis-*')), [])
 
+    def test_processor_preference_migrates_and_preserves_appearance(self):
+        path = self.studio.appearance_path
+        path.write_text('{"appearance":"dark"}')
+        studio = Studio(self.root / 'data', 'ffmpeg')
+        self.addCleanup(studio.close)
+        self.assertNotIn('rhythmBackend', studio.state_snapshot())
+        with self.assertRaises(ValueError):
+            studio.set_rhythm_backend('cpu')
+        studio.presentation = 'mac'
+        self.assertEqual(studio.state_snapshot()['rhythmBackend'], 'default')
+        studio.set_rhythm_backend('cpu')
+        self.assertEqual(json.loads(path.read_text())['appearance'], 'dark')
+        studio.set_appearance('light')
+        for unsupported in ('gpu', [], None):
+            with self.assertRaises(ValueError):
+                studio.set_rhythm_backend(unsupported)
+        restarted = Studio(self.root / 'data', 'ffmpeg')
+        self.addCleanup(restarted.close)
+        restarted.presentation = 'mac'
+        self.assertEqual(restarted.appearance, 'light')
+        self.assertEqual(restarted.state_snapshot()['rhythmBackend'], 'cpu')
+        with patch.object(Path, 'replace', side_effect=OSError('disk full')), self.assertRaises(OSError):
+            restarted.set_rhythm_backend('default')
+        self.assertFalse(path.with_suffix('.tmp').exists())
+        self.assertEqual(restarted.state_snapshot()['rhythmBackend'], 'cpu')
+        self.assertEqual(json.loads(path.read_text())['rhythmBackend'], 'cpu')
+        restarted.set_rhythm_backend('default')
+        self.assertEqual(json.loads(path.read_text()), {'appearance': 'light'})
+
+    def test_processor_choice_is_captured_when_analysis_is_requested(self):
+        loading, resume = threading.Event(), threading.Event()
+        self.addCleanup(resume.set)
+        def load(*_):
+            loading.set()
+            if not resume.wait(3):
+                raise RuntimeError('Model loading timed out')
+            return BUNDLE
+        with patch('music_studio.server.ModelBundle', side_effect=load), \
+                patch('music_studio.server.Analyzer', self.controlled()):
+            self.studio.set_rhythm_backend('cpu')
+            self.studio.analyze('powerful')
+            self.assertTrue(loading.wait(3))
+            self.studio.set_rhythm_backend('default')
+            resume.set()
+            self.assertTrue(self.entered.wait(3))
+            self.assertEqual(self.studio.analyzer.rhythm_backend, 'cpu')
+            self.finish()
+            self.studio.store.clear_cache()
+            self.start()
+            self.assertIsNone(getattr(self.studio.analyzer, 'rhythm_backend', None))
+            self.finish()
+
     def test_saved_result_skips_analyzer_and_keeps_saved_corrections(self):
         result = result_for(self.source)
         result['chords'][0].update(chord='D:min', edited=True)
@@ -93,6 +146,35 @@ class AnalysisJobsTests(unittest.TestCase):
             factory.assert_not_called()
         self.assertEqual(self.studio.state['analysisTask']['status'], 'done')
         self.assertEqual(self.studio.state['result']['chords'][0]['chord'], 'D:min')
+
+    def test_repeat_uses_saved_result_without_copying_audio_but_clear_cache_requires_new_copy(self):
+        with patch('music_studio.server.ModelBundle', return_value=BUNDLE), \
+                patch('music_studio.server.Analyzer', self.controlled()):
+            self.start()
+            self.finish()
+            self.studio.store.edit(self.studio.state['result'], 0, 'D:min')
+            with patch('music_studio.server.shutil.disk_usage', side_effect=AssertionError('Unexpected audio copy')):
+                self.studio.analyze('powerful')
+                self.studio.worker.join(3)
+            self.assertEqual(self.studio.state['analysisTask']['status'], 'done')
+            self.assertEqual(self.studio.state['result']['chords'][0]['chord'], 'D:min')
+            self.studio.store.clear_cache()
+            self.start()
+            self.assertEqual(next(self.studio.incoming.glob('.analysis-*')).read_bytes(), self.source.read_bytes())
+            self.finish()
+
+    def test_same_size_rewrite_with_restored_mtime_reads_new_bytes(self):
+        with patch('music_studio.server.ModelBundle', return_value=BUNDLE), \
+                patch('music_studio.server.Analyzer', self.controlled()):
+            self.start()
+            self.finish()
+            before = self.source.stat()
+            self.source.write_bytes(b'replaced bytes')
+            os.utime(self.source, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(self.source.stat().st_size, before.st_size)
+            self.start()
+            self.finish()
+            self.assertEqual(self.studio.state['result']['source_sha256'], hashlib.sha256(b'replaced bytes').hexdigest())
 
     def test_changed_source_does_not_reuse_saved_result(self):
         self.studio.store.save(result_for(self.source))

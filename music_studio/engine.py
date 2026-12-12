@@ -257,6 +257,7 @@ class Analyzer:
         self.cancelled = threading.Event()
         self.process = None
         self.rhythm = None
+        self.rhythm_backend = None
         self.verified_input = None
         # Mac Practice can show the full ensemble's preliminary chords before
         # rhythm-aware refinement. Other callers retain the original ordering.
@@ -314,7 +315,7 @@ class Analyzer:
             raise ValueError('Choose a media file smaller than 2 GB.')
         source_sha256 = self._source_digest(path)
         progress('Finding chords locally…')
-        rhythm = RhythmDetector(self.bundle.directory) if (self.bundle.directory / 'rhythm_manifest.json').is_file() else None
+        rhythm = RhythmDetector(self.bundle.directory, backend=self.rhythm_backend) if (self.bundle.directory / 'rhythm_manifest.json').is_file() else None
         self.rhythm = rhythm
         command = [self.ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe',
                    '-threads', '2', '-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn',
@@ -381,7 +382,9 @@ class Analyzer:
                 else:
                     probabilities = self.bundle.predict(pcm)
                 frame_count = len(probabilities) if probabilities is not None else math.ceil(len(pcm)/2048)
-                silent_contexts=context_silence_mask(pcm)
+                # The ensemble consumes the overlap-weighted probabilities
+                # directly. Only the standalone model needs per-frame labels.
+                silent_contexts = None if self.bundle.structured else context_silence_mask(pcm)
                 for index in range(frame_count):
                     global_index = start_sample // 2048 + index
                     start = global_index * 2048 / RATE
@@ -392,7 +395,8 @@ class Analyzer:
                         frames.append({'start': start, 'end': end, 'chord': 'X', 'model_score': 0., 'edited': False, '_prob': np.zeros(self.bundle.metadata['classes'],dtype=np.float32), '_weight': 0., '_silent': True})
                     frame = frames[global_index]
                     frame['end'] = end
-                    frame['_silent'] &= bool(silent_contexts[index])
+                    if silent_contexts is not None:
+                        frame['_silent'] &= bool(silent_contexts[index])
                     if probabilities is not None:
                         weight = max(.05,min(index+1,frame_count-index,27)/27)
                         frame['_prob'] += probabilities[index] * weight
@@ -418,6 +422,7 @@ class Analyzer:
             probability = frame.pop('_prob') / max(frame.pop('_weight'),1e-8)
             if baseline_probabilities is not None:
                 baseline_probabilities.append(probability)
+                continue
             ranked = np.argsort(probability)[-2:]
             selected = int(ranked[-1]); score = float(probability[selected])
             label = self.bundle.metadata['labels'][selected]
@@ -426,6 +431,8 @@ class Analyzer:
             if frame.pop('_silent'):
                 label, score = 'N', 0.
             frame['chord'], frame['model_score'] = label, score
+        if baseline_probabilities is not None:
+            frames.clear()
         # Baseline inference is finished. Keep only its probabilities while the
         # rhythm/ensemble stages run, rather than retaining their model arenas.
         self.bundle.frontend.close()
@@ -439,8 +446,7 @@ class Analyzer:
         else:
             peaks = [float(np.max(np.abs(envelope_tail), initial=0))]
 
-        def result_for(decoded_frames, rhythm_result, preliminary=False):
-            events = chord_events(decoded_frames)
+        def result_for(events, rhythm_result, preliminary=False):
             if preliminary:
                 bpm, beats = None, []
             elif rhythm:
@@ -468,9 +474,10 @@ class Analyzer:
                     rhythm.close()
                 timings['rhythm_seconds'] = round(time.perf_counter()-stage_started, 3)
 
-        def publish_chords(decoded_frames):
+        def publish_chords(events):
             self.check()
-            value = result_for(decoded_frames, {}, preliminary=True)
+            # The preview consumer may edit its copy before rhythm finishes.
+            value = result_for([dict(event) for event in events], {}, preliminary=True)
             timings['chords_ready_seconds'] = round(time.perf_counter()-started, 3)
             self.chords_ready(value)
             self.check()
@@ -493,26 +500,37 @@ class Analyzer:
                     # original mapped PCM, rather than rerunning any network.
                     del features
                     baseline = np.asarray(baseline_probabilities)
+                    del baseline_probabilities
                     if chords_first:
                         stage_started = time.perf_counter()
-                        preliminary_frames = recognizer.decode(heads, baseline,
+                        frames = recognizer.decode(heads, baseline,
                             self.bundle.manifest['models']['extended']['labels'], duration, [], decoded_audio, self.check)
                         timings['initial_chord_decode_seconds'] = round(time.perf_counter()-stage_started, 3)
-                        publish_chords(preliminary_frames)
-                        del preliminary_frames
+                        events = chord_events(frames)
+                        del frames
+                        publish_chords(events)
                         rhythm_result = find_rhythm()
-                    stage_started = time.perf_counter()
-                    frames = recognizer.decode(heads, baseline, self.bundle.manifest['models']['extended']['labels'],
-                                               duration, rhythm_result.get('beats', []), decoded_audio, self.check)
-                    timings['chord_decode_seconds'] = round(time.perf_counter()-stage_started, 3)
+                        self.check()
+                    beats = rhythm_result.get('beats', [])
+                    if chords_first and not beats:
+                        # The preview was decoded with precisely this empty beat grid.
+                        timings['chord_decode_seconds'] = 0.
+                    else:
+                        stage_started = time.perf_counter()
+                        frames = recognizer.decode(heads, baseline, self.bundle.manifest['models']['extended']['labels'],
+                                                   duration, beats, decoded_audio, self.check)
+                        timings['chord_decode_seconds'] = round(time.perf_counter()-stage_started, 3)
+                        events = chord_events(frames)
                 finally:
                     del decoded_audio
             finally:
                 recognizer.close()
-        elif chords_first:
-            publish_chords(frames)
-            rhythm_result = find_rhythm()
-        result = result_for(frames, rhythm_result)
+        else:
+            events = chord_events(frames)
+            if chords_first:
+                publish_chords(events)
+                rhythm_result = find_rhythm()
+        result = result_for(events, rhythm_result)
         print('BLAZE_ANALYSIS_TIMING ' + json.dumps(dict(timings,
               total_seconds=round(time.perf_counter()-started, 3), duration_seconds=sample_count/RATE)), flush=True)
         result['analysis_seconds'] = round(time.perf_counter() - started, 3)

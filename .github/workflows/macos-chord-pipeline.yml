@@ -17,6 +17,12 @@ jobs:
           python-version: '3.12.10'
       - name: Install the production numerical runtime
         run: python -m pip install numpy==1.26.4 onnxruntime==1.31.0
+      - name: Compile and verify the native chord decoder
+        env:
+          BLAZE_REQUIRE_NATIVE_CHORDS: '1'
+        run: |
+          python -c 'from tools.build_macos_studio import build_chord_decoder; build_chord_decoder()'
+          python tests/Blaze-Native-Chords-Tests.py
       - name: Fetch checksum-pinned production chord assets
         run: |
           python - <<'PY'
@@ -50,8 +56,16 @@ jobs:
           fi
       - name: Generate a 150-second stereo transition fixture
         run: python tools/create_chord_benchmark_fixture.py --output 'build/chord-pipeline/Benchmark session.wav'
+      - name: Compare Rust and NumPy using identical production model outputs
+        run: python tools/benchmark_chord_decoder.py --source 'build/chord-pipeline/Benchmark session.wav' --models build/chord-pipeline/models --ffmpeg "$PWD/tools/macos_decoder/output/bin/ffmpeg"
       - name: Compare complete app workers and exact recognition results
-        run: python tools/benchmark_macos_chord_pipeline.py --source 'build/chord-pipeline/Benchmark session.wav' --models build/chord-pipeline/models --ffmpeg "$PWD/tools/macos_decoder/output/bin/ffmpeg" --output build/chord-pipeline/results --runs 2
+        env:
+          BLAZE_REQUIRE_NATIVE_CHORDS: '1'
+        run: |
+          python tools/benchmark_macos_chord_pipeline.py --source 'build/chord-pipeline/Benchmark session.wav' --models build/chord-pipeline/models --ffmpeg "$PWD/tools/macos_decoder/output/bin/ffmpeg" --output build/chord-pipeline/results --runs 2
+          for log in build/chord-pipeline/results/{current,cpu-rhythm}-*/worker.log; do
+            grep -Fx 'BLAZE_CHORD_DECODER rust' "$log"
+          done
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:

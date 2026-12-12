@@ -128,6 +128,27 @@ class ChordsFirstTests(unittest.TestCase):
         self.assertEqual(fixture.recognizer.decode.call_count, 2)
         self.assertIs(fixture.baseline_inputs[0], fixture.baseline_inputs[1])
 
+    def test_no_beats_reuses_ensemble_without_ranking_unused_baseline_labels(self):
+        fixture = self.fixture()
+        fixture.rhythm.finish.side_effect = None
+        fixture.rhythm.finish.return_value = {'beats': [], 'tempo_bpm': None, 'downbeats': []}
+        analyzer = Analyzer(fixture.bundle, 'ffmpeg')
+        analyzer.rhythm_backend = 'cpu'
+        def edit_preview(preview):
+            preview['chords'][0]['chord'] = 'F:maj'
+        analyzer.chords_ready = edit_preview
+        with patch('music_studio.engine.subprocess.Popen', return_value=fixture.process), \
+                patch('music_studio.engine.RhythmDetector', return_value=fixture.rhythm) as detector, \
+                patch('music_studio.engine.context_silence_mask') as mask, \
+                patch('music_studio.engine.np.argsort', side_effect=AssertionError('Unexpected baseline ranking')):
+            result = analyzer.analyze(self.source)
+        detector.assert_called_once_with(self.root, backend='cpu')
+        mask.assert_not_called()
+        fixture.recognizer.decode.assert_called_once()
+        self.assertEqual(result['chords'][0]['chord'], 'C:maj')
+        self.assertNotIn('analysis_stage', result)
+        validate(result)
+
     def test_cancel_after_preliminary_chords_stops_before_rhythm(self):
         fixture = self.fixture()
         analyzer = Analyzer(fixture.bundle, 'ffmpeg')

@@ -67,13 +67,13 @@ def peak_times(logits):
 
 
 class RhythmDetector:
-    def __init__(self,directory):
+    def __init__(self, directory, backend=None):
         self.directory=Path(directory)
         self.manifest=json.loads((self.directory/'rhythm_manifest.json').read_text(encoding='utf-8'))
         if any(self.manifest.get(k)!=v for k,v in {'schema_version':1,'sample_rate':22050,'hop_length':441,'n_fft':1024,'fps':50,'chunk_frames':1500,'border_frames':6}.items()):
             raise ValueError('Incompatible offline rhythm model.')
         ort.disable_telemetry_events()
-        self.runtime=StemRuntime()
+        self.runtime = StemRuntime(backend=backend)
         self.network=None
         self.network_frames=None
         with np.load(io.BytesIO(self._asset('frontend')),allow_pickle=False) as frontend:
@@ -101,7 +101,7 @@ class RhythmDetector:
             self.network=self.runtime.session(self._asset('network'),options,self.manifest['network']['sha256'],
                                               free_dimensions=dimensions)
             self.network_frames=frames
-        return self.network.run(None,{'spect':chunk[None].astype(np.float32)})
+        return self.network.run(None, {'spect': np.asarray(chunk, dtype=np.float32)[None]})
 
     def _asset(self,key):
         metadata=self.manifest[key];name=metadata['file']
@@ -123,7 +123,10 @@ class RhythmDetector:
         for number,start in enumerate(starts):
             check();progress(f'Finding beats and meter locally · {number+1} / {len(starts)}')
             chunk=spect[max(start,0):min(start+1500,size)]
-            chunk=np.pad(chunk,((max(0,-start),max(0,min(6,start+1500-size))),(0,0)))
+            left = max(0, -start)
+            right = max(0, min(6, start + 1500 - size))
+            if left or right:
+                chunk = np.pad(chunk, ((left, right), (0, 0)))
             outputs=self._predict(chunk)
             a,b=start+6,start+len(chunk)-6
             unused=~filled[a:b]

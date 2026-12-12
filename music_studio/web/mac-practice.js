@@ -244,7 +244,12 @@
  function chordLabel(chord){if(!chord||chord==='X')return 'Uncertain';if(chord==='N')return 'No chord';return pretty(chord);}
  function renderChords(){
   const recordingGuide=meta.sourceRevision===sourceRevision?meta.guide:null;
-  const guide=recordingGuide||state.practiceGuide;const candidate=recordingGuide?.chords?.length?recordingGuide.chords:state.practiceChords?.length?state.practiceChords:state.chords||[];
+  // Practice metadata may still contain the preview or an older correction.
+  // Keep the original recording's guide while listening to a separated stem.
+  const live=state.practiceGuide;
+  const sameAnalysis=live?.analysis_id&&live.analysis_id===recordingGuide?.analysisId;
+  const guide=state.selected==='source'&&sameAnalysis?live:recordingGuide||live;
+  const candidate=guide?.chords?.length?guide.chords:state.practiceChords?.length?state.practiceChords:state.chords||[];
   const beats=guide?.beats||noBeats;
   if(candidate!==lastGuide||beats!==lastGuideBeats||guideMode!==lastGuideMode){lastGuide=candidate;lastGuideBeats=beats;lastGuideMode=guideMode;guideBeats=beats;events=BlazePracticeGuide.build(candidate,{mode:guideMode,beats});}
   for(const mode of ['piano','detected']){attr($('guide-'+mode),'aria-pressed',String(mode===guideMode));prop($('guide-'+mode),'disabled',!events.length);}
@@ -331,7 +336,7 @@
  const timeUpdated=()=>{if(player.paused&&!host.hidden)requestUpdate();};
  player.addEventListener('timeupdate',timeUpdated);
  const mediaEvents=['play','pause','loadedmetadata','seeked','ratechange','volumechange','ended'];for(const event of mediaEvents)player.addEventListener(event,requestUpdate);
- const saveOnPause=()=>{if(meta.current?.id&&!restoring)scheduleSave(300,false);};player.addEventListener('pause',saveOnPause);player.addEventListener('seeked',saveOnPause);window.addEventListener('blaze-mac-media-changed',requestUpdate);window.addEventListener('blaze-mac-practice-state-changed',requestUpdate);
+ const saveOnPause=()=>{if(meta.current?.id&&!restoring)scheduleSave(300,false);};player.addEventListener('pause',saveOnPause);player.addEventListener('seeked',saveOnPause);window.addEventListener('blaze-mac-media-changed',requestUpdate);window.addEventListener('blaze-mac-practice-state-changed',requestUpdate);window.addEventListener('blaze-mac-analysis-changed',requestUpdate);
  const refreshPalette=()=>{peaksIdentity=null;requestUpdate();};
  const resize=new ResizeObserver(refreshPalette);resize.observe(root);
  const systemAppearance=matchMedia('(prefers-color-scheme: light)');systemAppearance.addEventListener('change',refreshPalette);
@@ -345,5 +350,5 @@
  for(const [id,label]of [['tab-studio','Practice'],['now-studio','Practise']]){const node=document.getElementById(id);if(node)node.textContent=label;}
  window.BlazeMac.navigate('studio');
  window.BlazeMacPractice={showPractice,refresh:refreshMetadata,snapshot:()=>({visible:active&&!host.hidden,mode:actualMode(),guideMode,requestedMode:pendingMode?.mode||null,transpose:transposeValue,audioPitch:audioPitchValue,pitchBusy,downloadBusy,recordingId:meta.recordingId,sessionId:meta.current?.id||null,pianoJobId:meta.pianoJobId,preparing:window.BlazeMacStems?.snapshot().status==='running',loopStart:a,loopEnd:b,loopEnabled:!!(state.loop&&a!==null&&b!==null),rate:player.playbackRate,pitchPreserved:player.preservesPitch,position:Number(player.currentTime)||0,savedSessions:meta.sessions?.length||0,saving,error})};
- window.addEventListener('pagehide',()=>{stopped=true;clearTimeout(timer);clearTimeout(saveTimer);cancelAnimationFrame(playFrame);cancelAnimationFrame(updateFrame);document.removeEventListener('visibilitychange',visibilityChanged);reducedMotion.removeEventListener('change',motionChanged);systemAppearance.removeEventListener('change',refreshPalette);appearanceObserver.disconnect();for(const view of chordViews)view.animation?.cancel();cancelRestore();resize.disconnect();observer.disconnect();document.removeEventListener('pointerdown',dismissSaved);root.removeEventListener('keydown',escapeSaved);document.removeEventListener('pointerdown',dismissDownload);root.removeEventListener('keydown',escapeDownload);for(const event of mediaEvents)player.removeEventListener(event,requestUpdate);player.removeEventListener('timeupdate',timeUpdated);player.removeEventListener('pause',saveOnPause);player.removeEventListener('seeked',saveOnPause);window.removeEventListener('blaze-mac-media-changed',requestUpdate);window.removeEventListener('blaze-mac-practice-state-changed',requestUpdate);},{once:true});
+ window.addEventListener('pagehide',()=>{stopped=true;clearTimeout(timer);clearTimeout(saveTimer);cancelAnimationFrame(playFrame);cancelAnimationFrame(updateFrame);document.removeEventListener('visibilitychange',visibilityChanged);reducedMotion.removeEventListener('change',motionChanged);systemAppearance.removeEventListener('change',refreshPalette);appearanceObserver.disconnect();for(const view of chordViews)view.animation?.cancel();cancelRestore();resize.disconnect();observer.disconnect();document.removeEventListener('pointerdown',dismissSaved);root.removeEventListener('keydown',escapeSaved);document.removeEventListener('pointerdown',dismissDownload);root.removeEventListener('keydown',escapeDownload);for(const event of mediaEvents)player.removeEventListener(event,requestUpdate);player.removeEventListener('timeupdate',timeUpdated);player.removeEventListener('pause',saveOnPause);player.removeEventListener('seeked',saveOnPause);window.removeEventListener('blaze-mac-media-changed',requestUpdate);window.removeEventListener('blaze-mac-practice-state-changed',requestUpdate);window.removeEventListener('blaze-mac-analysis-changed',requestUpdate);},{once:true});
 })();
