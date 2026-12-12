@@ -244,7 +244,12 @@
  function chordLabel(chord){if(!chord||chord==='X')return 'Uncertain';if(chord==='N')return 'No chord';return pretty(chord);}
  function renderChords(){
   const recordingGuide=meta.sourceRevision===sourceRevision?meta.guide:null;
-  const guide=recordingGuide||state.practiceGuide;const candidate=recordingGuide?.chords?.length?recordingGuide.chords:state.practiceChords?.length?state.practiceChords:state.chords||[];
+  // Practice metadata may still contain the preview or an older correction.
+  // Keep the original recording's guide while listening to a separated stem.
+  const live=state.practiceGuide;
+  const sameAnalysis=live?.analysis_id&&live.analysis_id===recordingGuide?.analysisId;
+  const guide=state.selected==='source'&&sameAnalysis?live:recordingGuide||live;
+  const candidate=guide?.chords?.length?guide.chords:state.practiceChords?.length?state.practiceChords:state.chords||[];
   const beats=guide?.beats||noBeats;
   if(candidate!==lastGuide||beats!==lastGuideBeats||guideMode!==lastGuideMode){lastGuide=candidate;lastGuideBeats=beats;lastGuideMode=guideMode;guideBeats=beats;events=BlazePracticeGuide.build(candidate,{mode:guideMode,beats});}
   for(const mode of ['piano','detected']){attr($('guide-'+mode),'aria-pressed',String(mode===guideMode));prop($('guide-'+mode),'disabled',!events.length);}

@@ -73,7 +73,13 @@ async function refresh(afterAnalysis){
             return;
         }
         syncRhythmBackend(state.rhythmBackend,ticket);
+        const busyChanged=busy!==state.busy,previousResult=result;
         if(firstStudioState){firstStudioState=false;if(state.name)showSection('studio');}busy=state.busy;analysisTask=state.analysisTask||null;$('status').textContent=state.progress;$('cancel').hidden=!busy;$('analyze').disabled=busy||analysisRequested||!state.name;$('import').disabled=analysisBlocksSelection()||importing;if(state.name!==sourceName||(state.name&&state.sourceRevision!==sourceRevision)){sourceRevision=state.sourceRevision;sourceName=state.name;if(!state.result&&result)applyResult(null);$('empty-wave').hidden=!!sourceName;$('error').hidden=true;$('filename').textContent=sourceName||'Your music, on your device';media.pause();if(sourceName)media.src='/media?token='+encodeURIComponent(token)+'&revision='+mediaSession+'-'+(++mediaRevision)+(Number.isSafeInteger(state.sourceRevision)?'&sourceRevision='+state.sourceRevision:'');else media.removeAttribute('src');media.classList.toggle('audio-only',state.mediaKind?state.mediaKind!=='video':state.discoveryItem?state.discoveryItem.kind!=='video':!/\.(mp4|webm|mkv|mov|m4v)$/i.test(sourceName));media.controls=!media.classList.contains('audio-only');media.load();loopStart=loopEnd=null;updateLoop();$('preview-title').textContent=media.classList.contains('audio-only')?'Audio':'Video Preview';$('audio-preview').hidden=!media.classList.contains('audio-only');$('audio-preview').textContent='♫ Local audio · '+sourceName;window.BlazeDesktop?.mediaChanged(state);}const identity=state.result?JSON.stringify([state.result.analysis_id,state.result.analysis_seconds,state.result.analysis_stage,state.result.rhythm_status,state.result.chords.filter(e=>e.edited),state.result.rhythm_correction]):'';if(identity!==lastResultId){lastResultId=identity;applyResult(state.result);}if(!state.name)media.classList.add('audio-only');if(state.error)failure(Error(state.error));
+        // Starting or cancelling before a preview can leave the result unchanged.
+        // Wake a paused Practice screen even when applyResult didn't run.
+        if(macPresentation&&busyChanged&&previousResult===result){
+            window.dispatchEvent(new Event('blaze-mac-analysis-changed'));
+        }
         if(macPresentation&&!document.hidden&&busy&&Number.isSafeInteger(state.analysisRevision)){
             // The server wakes this request on preview, selection, or completion.
             studioTimer=setTimeout(refresh,0,state.analysisRevision);
@@ -88,7 +94,24 @@ async function refresh(afterAnalysis){
 async function importFile(file){if(!file||analysisBlocksSelection()||importing)return;window.BlazeDesktop?.cancelPreparation();try{importing=true;$('import').disabled=true;$('error').hidden=true;$('status').textContent='Reading your file into the local workspace…';media.pause();media.removeAttribute('src');media.load();const response=await fetch('/api/import',{method:'POST',headers:{'X-Blaze-Token':token,'X-File-Name':encodeURIComponent(file.name)},body:file});const answer=await response.json();if(!response.ok)throw Error(answer.error);sourceName='';lastResultId='';applyResult(null);await refresh();}catch(error){failure(error);}finally{importing=false;$('import').value='';$('import').disabled=analysisBlocksSelection();}}
 $('import').onchange=event=>importFile(event.target.files[0]);
 let analysisRequested=false;
-$('analyze').onclick=async()=>{if(busy||analysisRequested||!sourceName)return;analysisRequested=true;$('analyze').disabled=true;try{$('error').hidden=true;if(rhythmSave)await rhythmSave;await api('/api/analyze',{model:$('model').value});await refresh();}catch(error){failure(error);}finally{analysisRequested=false;$('analyze').disabled=busy||!sourceName;}};
+$('analyze').onclick=async()=>{
+    if(busy||analysisRequested||!sourceName)return;
+    const model=$('model').value,revision=sourceRevision;
+    analysisRequested=true;
+    $('analyze').disabled=true;
+    try{
+        $('error').hidden=true;
+        if(rhythmSave)await rhythmSave;
+        if(revision!==sourceRevision)return;
+        await api('/api/analyze',macPresentation?{model,sourceRevision:revision}:{model});
+        await refresh();
+    }catch(error){
+        if(revision===sourceRevision)failure(error);
+    }finally{
+        analysisRequested=false;
+        $('analyze').disabled=busy||!sourceName;
+    }
+};
 $('cancel').onclick=()=>api('/api/cancel',{}).catch(failure);
 $('play').onclick=()=>{if(!sourceName)return;$('error').hidden=true;return media.paused?media.play().catch(failure):media.pause();};
 $('previous').onclick=()=>{if(!result)return seek(media.currentTime-10);const index=Math.max(0,current-(current>=0&&media.currentTime-result.chords[current].start<.3?1:0));seekChord(result.chords[index]);};

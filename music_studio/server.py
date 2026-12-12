@@ -890,7 +890,14 @@ def create_server(studio, port=0):
                     else:
                         raise ValueError('Unknown download action.')
                 elif path == '/api/analyze':
-                    studio.analyze(body.get('model', 'powerful'))
+                    # A selection can change while a settings save or the
+                    # request is in flight. Validate and pin under one lock.
+                    with studio.lock:
+                        if studio.presentation == 'mac' and 'sourceRevision' in body:
+                            revision = body['sourceRevision']
+                            if type(revision) is not int or revision != studio.source_revision:
+                                raise ValueError('The recording changed. Start analysis again.')
+                        studio.analyze(body.get('model', 'powerful'))
                 elif path == '/api/cancel':
                     studio.cancel_analysis()
                 elif path == '/api/edit':

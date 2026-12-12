@@ -120,6 +120,20 @@ async function preview(){
  await openProcessor('studio');
  assert.equal(await processor.inputValue(),'cpu');
  await page.locator('#close-settings').click();
+ // With playback paused, progress must wake up on the state transition and
+ // must disappear on cancellation even when no preview has arrived.
+ await page.evaluate(()=>{
+  window.analysisChanges=[];
+  window.addEventListener('blaze-mac-analysis-changed',()=>{
+   window.analysisChanges.push(window.BlazeMacStudio.viewState().analysisBusy);
+  });
+ });
+ await page.locator('#practice-analyze').click();
+ await page.waitForFunction(()=>document.getElementById('practice-analyze').textContent==='Cancel analysis');
+ assert.equal(await page.locator('#practice-analysis-progress').isVisible(),true);
+ await page.locator('#practice-analyze').click();
+ await page.waitForFunction(()=>!window.BlazeMacStudio.viewState().analysisBusy&&document.getElementById('practice-analysis-progress').hidden);
+ assert.deepEqual(await page.evaluate(()=>window.analysisChanges),[true,false]);
  await page.locator('#practice-play').click();await page.waitForFunction(()=>!document.getElementById('media').paused);
  const pendingState=page.waitForRequest(request=>new URL(request.url()).searchParams.has('afterAnalysis'));
  await page.locator('#practice-analyze').click();
@@ -170,6 +184,11 @@ async function preview(){
  if(evidence)await page.screenshot({path:path.join(evidence,'piano-prepare-loop.png'),fullPage:false,animations:'disabled'});
  await page.evaluate(()=>{window.BlazeMacStudio.commands.setLoop(2,13,true);window.BlazeMacStudio.commands.seek(12.5);});
  await page.waitForFunction(()=>window.BlazeMacStudio.viewState().loopStart===2&&document.querySelector('#practice-next-chord strong').textContent==='D#');
+ // A correction on the current recording supersedes the cached guide,
+ // including when playback is paused and chord display is transposed.
+ await api('/api/edit',{index:3,chord:'F:maj'});
+ await page.evaluate(()=>refresh());
+ await page.waitForFunction(()=>document.querySelector('#practice-current-chord strong').textContent==='F#');
  await page.locator('#practice-next-chord').click();
  await page.waitForFunction(()=>Math.abs(document.getElementById('media').currentTime-2)<.1);
  await page.emulateMedia({reducedMotion:'reduce'});
@@ -199,6 +218,30 @@ async function preview(){
  assert.equal(await page.locator('#practice-analysis-progress').isVisible(),false,'Another song’s task leaked into this progress bar');
  assert.equal(await page.locator('#practice-current-chord strong').textContent(),'—','Old preview leaked into a different recording');
  await page.locator('#practice-analyze').click();await page.waitForFunction(()=>!window.BlazeMacStudio.viewState().analysisBusy);
+ // Delay a successful save while the user changes recordings. Neither the
+ // queued click nor a stale HTTP request may analyse the new selection.
+ const revision=(await api('/api/state')).sourceRevision;
+ const count=fs.readFileSync(path.join(data,'analysis.count'),'utf8');
+ let saved,releaseSave;
+ const saveReceived=new Promise(resolve=>{saved=resolve;});
+ const resumeSave=new Promise(resolve=>{releaseSave=resolve;});
+ await page.route('**/api/rhythm-backend',async route=>{
+  const response=await route.fetch();
+  saved();await resumeSave;
+  await route.fulfill({response});
+ },{times:1});
+ await openProcessor('studio');
+ await processor.selectOption('default');await saveReceived;
+ await page.locator('#close-settings').click();
+ await page.locator('#practice-analyze').click();
+ assert.equal(await page.evaluate(()=>analysisRequested),true);
+ await page.locator('#import').setInputFiles(path.join(data,'Practice song.wav'));
+ await page.waitForFunction(()=>document.getElementById('practice-title').textContent==='Practice song');
+ releaseSave();
+ await page.waitForFunction(()=>!analysisRequested);
+ await assert.rejects(api('/api/analyze',{model:'powerful',sourceRevision:revision}),/recording changed/);
+ assert.equal((await api('/api/state')).busy,false);
+ assert.equal(fs.readFileSync(path.join(data,'analysis.count'),'utf8'),count);
  assert.equal(errors.length,0,errors.join('\n'));console.log('PASS: rhythm processor selection, rollback and persistence, early chords, background rhythm, piano phrasing/detected, preparation cues, looping, live controls, final refinement, cancellation and source guards.');
 }catch(error){console.error(error.stack);if(stderr)console.error(stderr);process.exitCode=1;}
 finally{
