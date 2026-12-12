@@ -17,6 +17,7 @@ class MelAccumulator:
     def __init__(self,window,filters):
         self.window,self.filters=window,filters
         self.buffer=np.empty(0,dtype=np.float32)
+        self.tail=np.empty(0,dtype=np.float32)
         self.features=[]
         self.samples=0
         self.initial=True
@@ -25,8 +26,8 @@ class MelAccumulator:
     def feed(self,pcm):
         pcm=np.asarray(pcm,dtype=np.float32)
         self.samples+=len(pcm)
-        if not self.audible:
-            self.audible = float(np.max(np.abs(pcm), initial=0)) > 1e-5
+        self.audible |= float(np.max(np.abs(pcm),initial=0))>1e-5
+        self.tail=np.concatenate((self.tail,pcm))[-513:].copy()
         self.buffer=np.concatenate((self.buffer,pcm))
         if self.initial:
             if len(self.buffer)<513:return
@@ -37,19 +38,13 @@ class MelAccumulator:
     def _extract(self):
         if len(self.buffer)<1024:return
         windows=np.lib.stride_tricks.sliding_window_view(self.buffer,1024)[::441]
-        magnitude = np.abs(np.fft.rfft(windows * self.window, axis=1))
-        magnitude /= 32
-        mel = magnitude.astype(np.float32) @ self.filters
-        mel *= 1000
-        np.log1p(mel, out=mel)
-        self.features.append(mel.astype(np.float32, copy=False))
+        magnitude=(np.abs(np.fft.rfft(windows*self.window,axis=1))/32).astype(np.float32)
+        self.features.append(np.log1p(1000*(magnitude@self.filters)).astype(np.float32))
         self.buffer=self.buffer[len(windows)*441:].copy()
 
     def finish(self):
         if self.initial:return np.empty((0,128),dtype=np.float32)
-        # The unused overlap holds at least 583 samples after extraction
-        # (1024 - 441), including the 513 needed to reflect the right edge.
-        self.buffer=np.concatenate((self.buffer,self.buffer[-2:-514:-1]))
+        self.buffer=np.concatenate((self.buffer,self.tail[-2::-1]))
         self._extract()
         result=np.concatenate(self.features) if self.features else np.empty((0,128),dtype=np.float32)
         self.features.clear()
@@ -72,13 +67,13 @@ def peak_times(logits):
 
 
 class RhythmDetector:
-    def __init__(self,directory):
+    def __init__(self, directory, backend=None):
         self.directory=Path(directory)
         self.manifest=json.loads((self.directory/'rhythm_manifest.json').read_text(encoding='utf-8'))
         if any(self.manifest.get(k)!=v for k,v in {'schema_version':1,'sample_rate':22050,'hop_length':441,'n_fft':1024,'fps':50,'chunk_frames':1500,'border_frames':6}.items()):
             raise ValueError('Incompatible offline rhythm model.')
         ort.disable_telemetry_events()
-        self.runtime=StemRuntime()
+        self.runtime = StemRuntime(backend=backend)
         self.network=None
         self.network_frames=None
         with np.load(io.BytesIO(self._asset('frontend')),allow_pickle=False) as frontend:

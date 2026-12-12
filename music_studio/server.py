@@ -74,10 +74,13 @@ class Studio:
         self.state.update(discoveryItem=None, sourceRevision=0, mediaKind=media_kind(self.source))
         self.appearance_path = self.directory / 'appearance.json'
         self.appearance = 'system'
+        self.rhythm_backend = 'default'
         try:
             saved = json.loads(self.appearance_path.read_text(encoding='utf-8'))
             if isinstance(saved, dict) and saved.get('appearance') in ('system', 'light', 'dark'):
                 self.appearance = saved['appearance']
+            if isinstance(saved, dict) and saved.get('rhythmBackend') == 'cpu':
+                self.rhythm_backend = 'cpu'
         except (OSError, ValueError, TypeError):
             pass
 
@@ -98,6 +101,7 @@ class Studio:
                 state['analysisTask'] = dict(state['analysisTask'])
             if self.presentation == 'mac':
                 state['analysisRevision'] = self.analysis_revision
+                state['rhythmBackend'] = self.rhythm_backend
             return state
 
     def open_local_file(self, selected):
@@ -156,10 +160,27 @@ class Studio:
         if appearance not in ('system', 'light', 'dark'):
             raise ValueError('Choose System, Light, or Dark appearance.')
         with self.lock:
-            temporary = self.appearance_path.with_suffix('.tmp')
-            temporary.write_text(json.dumps({'appearance': appearance}), encoding='utf-8')
+            self._save_preferences(appearance, self.rhythm_backend)
+
+    def set_rhythm_backend(self, backend):
+        if self.presentation != 'mac' or backend not in ('default', 'cpu'):
+            raise ValueError('Choose a supported Mac rhythm processor.')
+        with self.lock:
+            self._save_preferences(self.appearance, backend)
+
+    def _save_preferences(self, appearance, rhythm_backend):
+        temporary = self.appearance_path.with_suffix('.tmp')
+        preferences = {'appearance': appearance}
+        if rhythm_backend != 'default':
+            preferences['rhythmBackend'] = rhythm_backend
+        try:
+            temporary.write_text(json.dumps(preferences), encoding='utf-8')
             temporary.replace(self.appearance_path)
-            self.appearance = appearance
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            raise
+        self.appearance = appearance
+        self.rhythm_backend = rhythm_backend
 
     def analyze(self, selected):
         if selected not in ('major_minor', 'extended', 'refined', 'powerful'):
@@ -174,6 +195,7 @@ class Studio:
             # Opening the file pins its bytes even if a browser import is later
             # unlinked. Copying and hashing happen on the worker, never in a UI handler.
             source, name = self.source, self.name
+            rhythm_backend = self.rhythm_backend if self.presentation == 'mac' else 'default'
             stream = source.open('rb')
             input_stat = os.fstat(stream.fileno())
             source_key = self.source_identity(source, input_stat)
@@ -310,6 +332,8 @@ class Studio:
                         analyzer = (ChordMiniAnalyzer if candidate else Analyzer)(bundle, self.ffmpeg)
                         if self.presentation == 'mac' and not candidate:
                             analyzer.chords_ready = publish_chords
+                            if rhythm_backend == 'cpu':
+                                analyzer.rhythm_backend = 'cpu'
                         if pinned:
                             # This private copy was hashed while being written above.
                             stamp = pinned.stat()
@@ -832,6 +856,11 @@ def create_server(studio, port=0):
                         self.json({'ok': True})
                     else:
                         self.json({'error': 'Not found.'}, 404)
+                    return
+                if path == '/api/rhythm-backend' and studio.presentation == 'mac':
+                    backend = body.get('backend')
+                    studio.set_rhythm_backend(backend)
+                    self.json({'rhythmBackend': backend})
                     return
                 if path == '/api/appearance':
                     studio.set_appearance(body.get('appearance'))
