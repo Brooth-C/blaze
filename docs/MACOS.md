@@ -66,8 +66,27 @@ from the checksum-pinned Windows release, not retrained. The BS-RoFormer, Spleet
 staged from checksum-pinned exports. The legacy four-stem SCNet API remains for compatibility.
 `tools/stage_macos_studio.py` pins Node 22.20.0
 and builds the plain yt-dlp 2026.8.19 plus EJS 0.8.0 downloader, excluding optional GPL libraries. The build uses Python 3.12.10, PyInstaller 6.16.0,
-pywebview 6.1, NumPy 1.26.4 and ONNX Runtime 1.20.1. The Cocoa bridge is isolated
+pywebview 6.1, NumPy 1.26.4 and ONNX Runtime 1.31.0. The Cocoa bridge is isolated
 from the shared interface and guards newer native classes at runtime.
+
+Practice uses Rust for the ensemble's chord sequence search. The builder
+compiles `music_studio/native/chord_decoder.rs` with the Apple Silicon Rust
+toolchain and signs the library inside the app. There are no external crates.
+The installed app needs no Rust toolchain. The existing NumPy decoder handles
+ties that can change the winning chord or which candidates survive.
+
+To test the decoder from the repository root on an Apple Silicon Mac running
+macOS 26, install the build dependencies above and `rustc` 1.85 or newer, then run
+
+```sh
+python -c 'from tools.build_macos_studio import build_chord_decoder; build_chord_decoder()'
+BLAZE_REQUIRE_NATIVE_CHORDS=1 python tests/Blaze-Native-Chords-Tests.py
+```
+
+Source runs without the compiled library use NumPy. The packaged app test
+checks the library's architecture and signature and verifies that Practice
+actually calls the decoder. The Mac chord benchmark compares both versions
+on the same predictions and checks every decoded frame before reporting timings.
 
 `tools/macos_decoder` builds FFmpeg 7.1.3 with LGPL-compatible options and exact
 LAME/Ogg/Vorbis/Opus sources. GPL, nonfree and version3 components are disabled.

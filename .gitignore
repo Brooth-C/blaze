@@ -54,6 +54,8 @@ music_studio/models/*.npz
 music_studio/stem_models/
 music_studio/incoming/
 music_studio/analyses/
+music_studio/libblaze_chords.dylib
+music_studio/libblaze_chords.so
 tools/macos_decoder/downloads/
 tools/macos_decoder/src/
 tools/macos_decoder/build/

@@ -5,6 +5,8 @@ checksum-verified ONNX files are used. Acoustic support is not calibrated.
 """
 from pathlib import Path
 import hashlib,json,tempfile
+import os
+import sys
 import numpy as np
 from .lv_frontend import PortableLVFrontend
 from .evidence import grouped_candidates
@@ -53,6 +55,28 @@ def observation_scores(priors,columns,baseline_frames,heads,components,start,end
     return np.ascontiguousarray(score.T)
 
 
+def _sequence_step(row,top,previous,scores,penalty,lookup,ranks):
+    """Reference beam update, also used for ambiguous native sort ties."""
+    # -2 is outside the beam and -1 is a newly suggested label. Scanning
+    # the workspace emits the same sorted union used to break score ties.
+    lookup[top]=-1
+    lookup[previous]=ranks[:len(previous)]
+    ids=np.flatnonzero(lookup>=-1).astype(np.int32)
+    if not len(previous):
+        values=row[ids].astype(np.float64);parents=np.full(len(ids),-1,dtype=np.int16)
+    else:
+        best=int(np.argmax(scores));changed=scores[best]-penalty
+        stay=lookup[ids];stay_scores=scores[np.maximum(stay,0)]
+        keep=(stay>=0)&(stay_scores>=changed)
+        parents=np.where(keep,stay,best).astype(np.int16)
+        values=np.where(keep,stay_scores,changed)+row[ids]
+    lookup[ids]=-2
+    retained=np.argsort(values)[-len(ranks):]
+    scores=values[retained]
+    scores-=scores.max()
+    return ids[retained],scores,parents[retained]
+
+
 def sequence_decode(emissions,penalties,beam=20,check=lambda:None,preselected=False):
     """Beam Viterbi with soft change costs; every frame may change chord."""
     history=[];previous=np.empty(0,dtype=np.int32);scores=np.empty(0,dtype=np.float64)
@@ -64,25 +88,10 @@ def sequence_decode(emissions,penalties,beam=20,check=lambda:None,preselected=Fa
         else:
             row=emission
             top=np.argpartition(row,-min(beam,len(row)))[-beam:]
-        # -2 is outside the beam and -1 is a newly suggested label. Scanning
-        # the workspace emits the same sorted union used to break score ties.
         if len(lookup)!=len(row):
             lookup=np.full(len(row),-2,dtype=np.int32)
-        lookup[top]=-1
-        lookup[previous]=ranks[:len(previous)]
-        ids=np.flatnonzero(lookup>=-1).astype(np.int32)
-        if not len(previous):
-            values=row[ids].astype(np.float64);parents=np.full(len(ids),-1,dtype=np.int16)
-        else:
-            best=int(np.argmax(scores));changed=scores[best]-penalties[t]
-            stay=lookup[ids];stay_scores=scores[np.maximum(stay,0)]
-            keep=(stay>=0)&(stay_scores>=changed)
-            parents=np.where(keep,stay,best).astype(np.int16)
-            values=np.where(keep,stay_scores,changed)+row[ids]
-        lookup[ids]=-2
-        retained=np.argsort(values)[-beam:];previous=ids[retained];scores=values[retained]
-        # Advanced indexing owns these arrays; later frames never mutate them.
-        scores-=scores.max();history.append((previous,parents[retained]))
+        previous,scores,parents=_sequence_step(row,top,previous,scores,penalties[t],lookup,ranks)
+        history.append((previous,parents))
     if not history:return np.empty(0,dtype=np.int32)
     cursor=int(np.argmax(scores));path=np.empty(len(history),dtype=np.int32)
     for t in range(len(history)-1,-1,-1):
@@ -247,7 +256,7 @@ class StructuredRecognizer:
             a=np.asarray(beats)[np.clip(positions,0,len(beats)-1)];b=np.asarray(beats)[np.clip(positions-1,0,len(beats)-1)]
             penalties[np.minimum(np.abs(times-a),np.abs(times-b))<.07]=1.8
         beam=20
-        def observations():
+        def observation_blocks():
             for start in range(0,count,128):
                 end=min(count,start+128)
                 score=observation_scores(priors,prior_columns,baseline_frames,heads,self.components,start,end)
@@ -256,10 +265,18 @@ class StructuredRecognizer:
                 # Partition the same independent rows in one bounded call.
                 # Keep only the beam columns; do not retain full-song logits.
                 tops=np.argpartition(score,-min(beam,score.shape[1]),axis=1)[:,-beam:].copy()
-                for n in range(start,end):
-                    row=score[n-start]
-                    yield row,tops[n-start]
-        chosen=sequence_decode(observations(),penalties,beam=beam,check=check,preselected=True)
+                yield score,tops
+
+        # The portable Android package shares this file without the Mac library.
+        use_native = False
+        if sys.platform == 'darwin' or os.environ.get('BLAZE_REQUIRE_NATIVE_CHORDS') == '1':
+            from . import native_chords
+            use_native = priors.dtype == np.float32 and native_chords.available()
+        if use_native:
+            chosen = native_chords.decode_blocks(observation_blocks(), penalties, check)
+        else:
+            observations = (pair for scores, tops in observation_blocks() for pair in zip(scores, tops))
+            chosen = sequence_decode(observations, penalties, beam=beam, check=check, preselected=True)
         bass_frames=np.minimum(np.arange(len(baseline))*4,len(heads[1])-1)
         base_names,base_confidence,base_margins=grouped_candidates(baseline,baseline_labels,heads[1][bass_frames])
         # A selected label repeats across many frames. Resolve its spelling and
