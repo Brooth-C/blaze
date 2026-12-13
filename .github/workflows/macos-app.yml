@@ -375,6 +375,13 @@ jobs:
           BLAZE_STEM_BACKEND=cpu BLAZE_REAL_ROFORMER=1 python tests/Blaze-Mac-Roformer-Tests.py
           BLAZE_STEM_BACKEND=cpu BLAZE_REAL_INSTRUMENTS=1 python tests/Blaze-Mac-Instruments-Tests.py
           BLAZE_STEM_BACKEND=cpu BLAZE_REAL_NATIVE_PIANO=1 python tests/Blaze-Mac-Native-Piano-Tests.py
+      - name: Measure bounded Core ML session reuse across RoFormer contexts
+        run: python tools/benchmark_macos_roformer_cache.py --models music_studio/stem_models --output build/roformer-cache/benchmark.json --contexts 3 --runs 2
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: Blaze-Mac-RoFormer-cache-profile
+          path: build/roformer-cache/benchmark.json
       - name: Build minimal separate downloader
         run: python tools/build_macos_downloader.py --arch ${{ matrix.arch }} --output build/mac-assets/bin --work build/mac-downloader --notices build/mac-assets/notices
       - name: Build Blaze.app
