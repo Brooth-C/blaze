@@ -78,10 +78,16 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     cache = args.output.parent / (args.output.stem + '-coreml-cache')
     cache.mkdir()
-    # Model input shape matches each original full 11-second RoFormer context.
-    # A fixed deterministic spectrum makes baseline and candidate comparable.
-    signal = np.random.default_rng(611).normal(
-        0, .1, (1, 2050, 1101, 2)).astype(np.float32)
+    # Build the same full-context input shape from a deterministic stereo
+    # signal, using the production transform rather than arbitrary tensors.
+    from music_studio.roformer import FFT, HOP, RATE, SEGMENT
+    from music_studio.roformer_transform import stft_bands_last
+    seconds = np.arange(SEGMENT, dtype=np.float32) / RATE
+    waveform = np.stack((
+        .10 * np.sin(2 * np.pi * 220 * seconds) + .03 * np.sin(2 * np.pi * 330 * seconds),
+        .08 * np.sin(2 * np.pi * 165 * seconds) + .02 * np.sin(2 * np.pi * 440 * seconds),
+    )).astype(np.float32)
+    signal = stft_bands_last(waveform, FFT, HOP)
     report = {
         'macos': platform.mac_ver()[0],
         'architecture': platform.machine(),
