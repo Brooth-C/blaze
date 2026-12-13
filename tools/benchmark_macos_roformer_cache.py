@@ -96,7 +96,15 @@ def main():
         ],
         'runs': [],
     }
-    baseline_sha = None
+    warmup = run_variant(args.models, cache, DEFAULT_BASELINE_BYTES, 1, signal)
+    reference_output_sha = warmup['output_sha256'][0]
+    report['warmup'] = {
+        'contexts': 1,
+        'session_creations': warmup['session_creations'],
+        'output_sha256': reference_output_sha,
+        'note': 'Populates the shared Core ML compilation cache before timing either variant.',
+    }
+    print('BLAZE_ROFORMER_CACHE_WARMUP ' + json.dumps(report['warmup']), flush=True)
     for repeat in range(args.runs):
         variants = [('baseline', DEFAULT_BASELINE_BYTES),
                     ('candidate', DEFAULT_CANDIDATE_BYTES)]
@@ -106,10 +114,7 @@ def main():
         for name, budget in variants:
             value = run_variant(args.models, cache, budget, args.contexts, signal)
             pair[name] = value
-            if name == 'baseline':
-                baseline_sha = baseline_sha or value['output_sha256']
-            expected = baseline_sha if baseline_sha is not None else value['output_sha256']
-            if value['output_sha256'] != expected:
+            if any(item != reference_output_sha for item in value['output_sha256']):
                 raise ValueError('The session-cache candidate changed RoFormer output bytes.')
             print('BLAZE_ROFORMER_CACHE ' + json.dumps({'repeat': repeat, 'variant': name,
                                                        'seconds': value['seconds_by_context'],
