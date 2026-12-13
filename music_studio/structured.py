@@ -264,7 +264,11 @@ class StructuredRecognizer:
                 score[quiet]=-1000;score[quiet,0]=0
                 # Partition the same independent rows in one bounded call.
                 # Keep only the beam columns; do not retain full-song logits.
-                tops=np.argpartition(score,-min(beam,score.shape[1]),axis=1)[:,-beam:].copy()
+                if use_native:
+                    from . import native_chords
+                    tops = native_chords.top_candidates(score, beam)
+                else:
+                    tops=np.argpartition(score,-min(beam,score.shape[1]),axis=1)[:,-beam:].copy()
                 yield score,tops
 
         # The portable Android package shares this file without the Mac library.

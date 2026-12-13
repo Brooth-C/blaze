@@ -43,6 +43,20 @@ class NativeChords(unittest.TestCase):
                 penalties = rng.choice([1.8, 2.8], frames).astype(np.float32)
                 self.assert_path(scores, penalties)
 
+    def test_native_top_candidates_match_numpy_with_cutoff_ties(self):
+        rng = np.random.default_rng(532)
+        for frames, width, tied in ((128, 1381, False), (73, 25, True),
+                                    (10, 7, False), (4, 1, True)):
+            scores = rng.normal(size=(frames, width)).astype(np.float32)
+            if tied:
+                scores = np.round(scores)
+            actual = native_chords.top_candidates(scores)
+            k = min(20, width)
+            expected = np.argpartition(scores, -k, axis=1)[:, -k:]
+            np.testing.assert_array_equal(np.sort(actual, axis=1), np.sort(expected, axis=1))
+        with self.assertRaises(ValueError):
+            native_chords.top_candidates(np.zeros((129, 25), np.float32))
+
     def test_ties_quiet_frames_and_zero_change_cost(self):
         rng = np.random.default_rng(612)
         scores = rng.integers(-5, 1, size=(384, 170)).astype(np.float32)

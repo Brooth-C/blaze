@@ -37,8 +37,50 @@ def _decoder():
     return decode
 
 
+@lru_cache(maxsize=1)
+def _candidate_selector():
+    """Load the companion bounded top-k selector from the same library."""
+    _decoder()
+    suffix = 'dylib' if sys.platform == 'darwin' else 'so'
+    path = Path(__file__).with_name('libblaze_chords.' + suffix)
+    try:
+        select = ctypes.CDLL(str(path.resolve())).blaze_top_candidates_v1
+    except (OSError, AttributeError):
+        if os.environ.get('BLAZE_REQUIRE_NATIVE_CHORDS') == '1':
+            raise
+        return None
+
+    def array(dtype, ndim, writable=False):
+        flags = 'C_CONTIGUOUS,ALIGNED' + (',WRITEABLE' if writable else '')
+        return np.ctypeslib.ndpointer(dtype=dtype, ndim=ndim, flags=flags)
+
+    select.argtypes = [ctypes.c_size_t, ctypes.c_size_t, array(np.float32, 2),
+                       array(np.intp, 2, True), array(np.uint8, 1, True)]
+    select.restype = ctypes.c_ssize_t
+    return select
+
+
 def available():
     return _decoder() is not None
+
+
+def top_candidates(scores, beam=BEAM):
+    """Return exact top-k indices, using NumPy for cutoff ties/nonfinite rows."""
+    select = _candidate_selector()
+    if select is None:
+        raise RuntimeError('The native chord candidate selector is unavailable.')
+    if (scores.ndim != 2 or scores.dtype != np.float32 or
+            not 1 <= len(scores) <= 128 or not 1 <= scores.shape[1] <= np.iinfo(np.int32).max or
+            beam != BEAM):
+        raise ValueError('Invalid chord candidate matrix.')
+    width = min(beam, scores.shape[1])
+    candidates = np.empty((len(scores), width), dtype=np.intp)
+    ambiguous = np.empty(len(scores), dtype=np.uint8)
+    if select(len(scores), scores.shape[1], scores, candidates, ambiguous) != 0:
+        raise ValueError('The native chord candidate selector rejected its input.')
+    for frame in np.flatnonzero(ambiguous):
+        candidates[frame] = np.argpartition(scores[frame], -width)[-width:]
+    return candidates
 
 
 def decode_blocks(blocks, penalties, check):

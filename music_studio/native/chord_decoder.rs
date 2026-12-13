@@ -133,3 +133,66 @@ pub unsafe extern "C" fn blaze_chords_v1(
         )
     }
 }
+
+/// Select the highest-scoring candidates, marking rows with cutoff ties for
+/// exact NumPy fallback. Returns 0 on success and -1 for invalid buffers.
+///
+/// # Safety
+/// Buffers are aligned, contiguous and disjoint. The score matrix has
+/// `frames*vocab` f32 elements, candidates has `frames*min(20,vocab)` usize
+/// elements, and ambiguous has `frames` writable u8 elements.
+#[no_mangle]
+pub unsafe extern "C" fn blaze_top_candidates_v1(
+    frames: usize,
+    vocab: usize,
+    scores: *const f32,
+    candidates: *mut usize,
+    ambiguous: *mut u8,
+) -> isize {
+    if !(1..=128).contains(&frames) || !(1..=i32::MAX as usize).contains(&vocab) {
+        return -1;
+    }
+    let width = BEAM.min(vocab);
+    unsafe {
+        let rows = slice::from_raw_parts(scores, frames.saturating_mul(vocab));
+        let chosen = slice::from_raw_parts_mut(candidates, frames.saturating_mul(width));
+        let flags = slice::from_raw_parts_mut(ambiguous, frames);
+        let mut partition = Vec::with_capacity(vocab);
+        for frame in 0..frames {
+            let row = &rows[frame * vocab..(frame + 1) * vocab];
+            let destination = &mut chosen[frame * width..(frame + 1) * width];
+            flags[frame] = 0;
+            if width == vocab {
+                for (index, output) in destination.iter_mut().enumerate() {
+                    *output = index;
+                }
+                continue;
+            }
+            if row.iter().any(|score| !score.is_finite()) {
+                flags[frame] = 1;
+                continue;
+            }
+            partition.clear();
+            partition.extend(
+                row.iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(index, score)| (score, index)),
+            );
+            let cut = vocab - width;
+            partition.select_nth_unstable_by(cut, |a, b| a.0.total_cmp(&b.0));
+            let boundary = partition[cut].0;
+            let greater = row.iter().filter(|&&score| score > boundary).count();
+            let equal = row.iter().filter(|&&score| score == boundary).count();
+            if greater < width && greater + equal > width {
+                flags[frame] = 1;
+                continue;
+            }
+            for (output, &(_, index)) in destination.iter_mut().zip(partition[cut..].iter()) {
+                *output = index;
+            }
+            destination.sort_unstable();
+        }
+    }
+    0
+}
