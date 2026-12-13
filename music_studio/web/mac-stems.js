@@ -4,6 +4,10 @@
     if (document.documentElement.dataset.presentation !== 'mac') return;
     const byId = id => document.getElementById(id);
     const labels = {vocals: 'Vocals', drums: 'Drums', bass: 'Bass', other: 'Other', piano: 'Piano', guitar: 'Guitar', strings: 'Strings', brass: 'Brass', synths: 'Synths', accompaniment: 'Accompaniment'};
+    // Poll responses are fresh objects even when nothing changed. Keep a refresh
+    // from rewriting the same DOM properties and waking layout/accessibility work.
+    const text = (node, value) => { value = String(value ?? ''); if (node.textContent !== value) node.textContent = value; };
+    const prop = (node, key, value) => { if (node[key] !== value) node[key] = value; };
     const button = document.createElement('button');
     button.id = 'split-stems'; button.textContent = 'Split stems'; button.hidden = true;
     byId('analyze').before(button);
@@ -25,8 +29,8 @@
     let lastResults = '', timer, actionError = '', lastPaint = [], lastEngineState = '';
     const paintError = () => {
         const message = actionError || state.error || '';
-        byId('stems-error').textContent = String(message);
-        byId('stems-error').hidden = !message;
+        text(byId('stems-error'), message);
+        prop(byId('stems-error'), 'hidden', !message);
     };
     const error = message => {
         actionError = message;
@@ -43,32 +47,32 @@
         }
         const running = state.status === 'running';
         const failed = state.status === 'failed';
-        dialog.querySelector('.stems-description').hidden = running || state.status === 'done';
-        button.hidden = state.available !== true;
-        button.textContent = running ? 'Stems · ' + Math.round((Number(state.progress) || 0) * 100) + '%' : failed ? 'Separation failed' : 'Split Stems';
-        button.disabled = submitting || (!running && !failed && !sourceName);
-        button.title = failed ? String(state.error || 'Open separation details to try again.') : '';
-        taskButton.hidden = !running && !failed && state.status !== 'done';
-        taskButton.textContent = running ? 'Separating stems · ' + Math.round((Number(state.progress) || 0) * 100) + '%' : failed ? 'Separation failed · View details' : 'Stems ready';
-        taskButton.title = button.title;
-        byId('stems-background').hidden = !running;
-        byId('stems-start').disabled = submitting || !sourceName;
-        byId('stems-start').hidden = running;
-        byId('stems-five').hidden = running;
-        byId('stems-five').disabled = submitting || !sourceName;
-        byId('stems-piano').hidden = running;
-        byId('stems-piano').disabled = submitting || !sourceName;
-        byId('stems-cancel').hidden = !running;
-        byId('stems-cancel').disabled = submitting;
-        byId('stems-progress-panel').hidden = !running;
-        byId('stems-progress').value = Math.max(0, Math.min(1, Number(state.progress) || 0));
-        byId('stems-source').textContent = running ? 'Processing ' + (state.sourceName || 'your recording') : 'Selected recording: ' + (sourceName || 'Choose a recording in Studio.');
-        byId('stems-source').title = byId('stems-source').textContent;
-        byId('stems-results-heading').hidden = state.status !== 'done';
-        byId('stems-results-heading').textContent = 'Saved stems: ' + (state.sourceName || 'Recording');
-        byId('stems-message').textContent = state.message || (state.status === 'done' ? 'Your stems are ready.' : 'Ready to separate this recording.');
-        byId('stems-folder').hidden = state.status !== 'done';
-        byId('stems-folder').disabled = submitting;
+        prop(dialog.querySelector('.stems-description'), 'hidden', running || state.status === 'done');
+        prop(button, 'hidden', state.available !== true);
+        text(button, running ? 'Stems · ' + Math.round((Number(state.progress) || 0) * 100) + '%' : failed ? 'Separation failed' : 'Split Stems');
+        prop(button, 'disabled', submitting || (!running && !failed && !sourceName));
+        prop(button, 'title', failed ? String(state.error || 'Open separation details to try again.') : '');
+        prop(taskButton, 'hidden', !running && !failed && state.status !== 'done');
+        text(taskButton, running ? 'Separating stems · ' + Math.round((Number(state.progress) || 0) * 100) + '%' : failed ? 'Separation failed · View details' : 'Stems ready');
+        prop(taskButton, 'title', button.title);
+        prop(byId('stems-background'), 'hidden', !running);
+        prop(byId('stems-start'), 'disabled', submitting || !sourceName);
+        prop(byId('stems-start'), 'hidden', running);
+        prop(byId('stems-five'), 'hidden', running);
+        prop(byId('stems-five'), 'disabled', submitting || !sourceName);
+        prop(byId('stems-piano'), 'hidden', running);
+        prop(byId('stems-piano'), 'disabled', submitting || !sourceName);
+        prop(byId('stems-cancel'), 'hidden', !running);
+        prop(byId('stems-cancel'), 'disabled', submitting);
+        prop(byId('stems-progress-panel'), 'hidden', !running);
+        prop(byId('stems-progress'), 'value', Math.max(0, Math.min(1, Number(state.progress) || 0)));
+        text(byId('stems-source'), running ? 'Processing ' + (state.sourceName || 'your recording') : 'Selected recording: ' + (sourceName || 'Choose a recording in Studio.'));
+        prop(byId('stems-source'), 'title', byId('stems-source').textContent);
+        prop(byId('stems-results-heading'), 'hidden', state.status !== 'done');
+        text(byId('stems-results-heading'), 'Saved stems: ' + (state.sourceName || 'Recording'));
+        text(byId('stems-message'), state.message || (state.status === 'done' ? 'Your stems are ready.' : 'Ready to separate this recording.'));
+        prop(byId('stems-folder'), 'hidden', state.status !== 'done');
+        prop(byId('stems-folder'), 'disabled', submitting);
         paintError();
         const rows = state.status === 'done' && Array.isArray(state.stems) ? state.stems.filter(row => labels[row.id]) : [];
         const identity = JSON.stringify([state.jobId, rows]);
@@ -98,7 +102,7 @@
                 container.append(label, open, save); byId('stems-results').append(container);
             }
         }
-        for (const open of byId('stems-results').querySelectorAll('button')) open.disabled = submitting || analysisBlocksSelection();
+        for (const open of byId('stems-results').querySelectorAll('button')) prop(open, 'disabled', submitting || analysisBlocksSelection());
     };
     const refreshState = async () => {
         if (stopped || requestInFlight) return;
