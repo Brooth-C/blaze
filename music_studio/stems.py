@@ -95,12 +95,11 @@ def _write_float_samples(stream, samples):
 
 
 class Separator:
-    def __init__(self, model_directory=None, ffmpeg='ffmpeg', runtime_backend=None,
-                 session_cache_bytes=None):
+    def __init__(self, model_directory=None, ffmpeg='ffmpeg', runtime_backend=None):
         self.directory = Path(model_directory or Path(__file__).parent / 'stem_models')
         self.ffmpeg = str(ffmpeg)
         self.session = None
-        self.runtime = StemRuntime(backend=runtime_backend, session_cache_bytes=session_cache_bytes)
+        self.runtime = StemRuntime(backend=runtime_backend) if runtime_backend is not None else StemRuntime()
 
     def _load(self, cancel_event):
         if self.session is not None:
