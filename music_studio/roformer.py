@@ -45,8 +45,10 @@ class RoformerSeparator(Separator):
     processing_message = 'Separating vocals, drums, bass and other…'
     completed_message = 'The main stems are ready.'
 
-    def __init__(self, model_directory=None, ffmpeg='ffmpeg', runtime_backend=None):
-        super().__init__(model_directory, ffmpeg, runtime_backend=runtime_backend)
+    def __init__(self, model_directory=None, ffmpeg='ffmpeg', runtime_backend=None,
+                 session_cache_bytes=None):
+        super().__init__(model_directory, ffmpeg, runtime_backend=runtime_backend,
+                         session_cache_bytes=session_cache_bytes)
         self.directory = self.directory / 'roformer'
         self.block_progress = lambda fraction: None
 
