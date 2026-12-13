@@ -120,7 +120,7 @@ class StemRuntime:
         session = self.session(data, options, model_sha)
         # Sticky admission avoids cycling an LRU through every graph on each
         # chunk. This bounds retained weights, not Core ML's total memory use.
-        if (self.backend == 'coreml' and len(self._sessions) < 32
+        if (self.backend == 'coreml' and len(self._sessions) < 2
                 and self._session_bytes + model_bytes <= SESSION_CACHE_BYTES):
             self._sessions[key] = session
             self._session_bytes += model_bytes
