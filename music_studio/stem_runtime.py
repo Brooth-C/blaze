@@ -21,7 +21,7 @@ SESSION_CACHE_BYTES = 32 * 1024**2
 
 
 class StemRuntime:
-    def __init__(self, backend=None, cache=None, profile=None):
+    def __init__(self, backend=None, cache=None, profile=None, session_cache_bytes=None):
         requested = backend if backend is not None else os.environ.get('BLAZE_STEM_BACKEND')
         self.backend = requested or self.default_backend()
         if self.backend not in ('cpu', 'coreml'):
@@ -29,6 +29,9 @@ class StemRuntime:
         self.cache = Path(cache) if cache else Path.home() / 'Library/Caches/Blaze/StemCoreML'
         profile = profile or os.environ.get('BLAZE_STEM_PROFILE_DIR')
         self.profile = Path(profile) if profile else None
+        self.session_cache_bytes = SESSION_CACHE_BYTES if session_cache_bytes is None else session_cache_bytes
+        if type(self.session_cache_bytes) is not int or self.session_cache_bytes < 0:
+            raise ValueError('The model-session cache limit must be a nonnegative byte count.')
         self.records = []
         self._pending = {}
         self._sessions = {}
@@ -120,8 +123,8 @@ class StemRuntime:
         session = self.session(data, options, model_sha)
         # Sticky admission avoids cycling an LRU through every graph on each
         # chunk. This bounds retained weights, not Core ML's total memory use.
-        if (self.backend == 'coreml' and len(self._sessions) < 2
-                and self._session_bytes + model_bytes <= SESSION_CACHE_BYTES):
+        if (self.backend == 'coreml' and len(self._sessions) < 32
+                and self._session_bytes + model_bytes <= self.session_cache_bytes):
             self._sessions[key] = session
             self._session_bytes += model_bytes
         return session
