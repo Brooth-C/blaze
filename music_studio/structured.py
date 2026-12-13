@@ -7,6 +7,7 @@ from pathlib import Path
 import hashlib,json,tempfile
 import os
 import sys
+import weakref
 import numpy as np
 from .lv_frontend import PortableLVFrontend
 from .evidence import grouped_candidates
@@ -145,6 +146,7 @@ class StructuredRecognizer:
         self.components[:,1]+=1
         if self.components.shape!=(len(self.labels),6) or np.any(self.components<0):raise ValueError('Invalid chord component vocabulary.')
         self.audio=tempfile.TemporaryFile();self.samples=0
+        self._candidate_evidence_cache=None
 
     def _asset(self,metadata):
         name=metadata['file']
@@ -163,6 +165,7 @@ class StructuredRecognizer:
     def close(self):
         if not self.audio.closed:
             self.audio.close()
+        self._candidate_evidence_cache=None
 
     def finish(self):
         for network in self.networks:
@@ -226,6 +229,7 @@ class StructuredRecognizer:
     def decode(self,heads,baseline,baseline_labels,duration,beats,pcm,check=lambda:None):
         count=min(len(heads[0]),int(np.ceil(duration*22050/512)))
         times=np.arange(count)*512/22050
+        baseline_labels=tuple(baseline_labels)
         lookup={label:i for i,label in enumerate(baseline_labels)}
         baseline_frames=np.minimum((times*22050/2048).astype(int),len(baseline)-1)
         groups=[];group_lookup={};prior_columns=[]
@@ -282,7 +286,15 @@ class StructuredRecognizer:
             observations = (pair for scores, tops in observation_blocks() for pair in zip(scores, tops))
             chosen = sequence_decode(observations, penalties, beam=beam, check=check, preselected=True)
         bass_frames=np.minimum(np.arange(len(baseline))*4,len(heads[1])-1)
-        base_names,base_confidence,base_margins=grouped_candidates(baseline,baseline_labels,heads[1][bass_frames])
+        cached=getattr(self,'_candidate_evidence_cache',None)
+        if (cached is not None and cached[0]() is baseline and cached[1]() is heads[1]
+                and cached[2]==baseline_labels):
+            base_names,base_confidence,base_margins=cached[3]
+        else:
+            base_names,base_confidence,base_margins=grouped_candidates(
+                baseline,baseline_labels,heads[1][bass_frames])
+            self._candidate_evidence_cache=(weakref.ref(baseline),weakref.ref(heads[1]),
+                                             baseline_labels,(base_names,base_confidence,base_margins))
         # A selected label repeats across many frames. Resolve its spelling and
         # active extension heads once per vocabulary entry, outside the hot loop.
         label_info=[]
