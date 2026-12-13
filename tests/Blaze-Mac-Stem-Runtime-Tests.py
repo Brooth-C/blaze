@@ -86,7 +86,8 @@ class RuntimeTests(unittest.TestCase):
     def test_file_sessions_reuse_verified_graphs_only_within_one_job(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            runtime = StemRuntime(backend='cpu', cache=root/'cache', profile=root/'profiles')
+            runtime = StemRuntime(backend='cpu', cache=root/'cache', profile=root/'profiles',
+                                  session_cache_bytes=16)
             # Mock only the unavailable Core ML session constructor; exercise
             # the real cache, checksum, profile and release lifecycle.
             runtime.backend = 'coreml'
@@ -101,8 +102,7 @@ class RuntimeTests(unittest.TestCase):
                 payload = bytes([i]) * 8
                 path = root/f'{i}.onnx';path.write_bytes(payload)
                 files.append((path, hashlib.sha256(payload).hexdigest(), len(payload)))
-            with patch('music_studio.stem_runtime.ort.InferenceSession', side_effect=create), \
-                 patch('music_studio.stem_runtime.SESSION_CACHE_BYTES', 16):
+            with patch('music_studio.stem_runtime.ort.InferenceSession', side_effect=create):
                 for _ in range(3):
                     for path, sha, size in files:
                         session = runtime.session_from_file(path, Mock(), sha, size)
@@ -127,9 +127,9 @@ class RuntimeTests(unittest.TestCase):
             path = Path(d)/'graph.onnx';path.write_bytes(b'verified')
             sha = hashlib.sha256(path.read_bytes()).hexdigest()
             for backend in ('cpu', 'coreml'):
-                runtime = StemRuntime(backend='cpu');runtime.backend = backend
-                with patch.object(runtime, 'session', side_effect=lambda *args: Mock()) as create, \
-                     patch('music_studio.stem_runtime.SESSION_CACHE_BYTES', 4):
+                runtime = StemRuntime(backend='cpu', session_cache_bytes=4)
+                runtime.backend = backend
+                with patch.object(runtime, 'session', side_effect=lambda *args: Mock()) as create:
                     for _ in range(2):
                         session = runtime.session_from_file(path, Mock(), sha, 8)
                         runtime.finish(session)
