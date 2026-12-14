@@ -163,6 +163,7 @@ class RoformerSeparator(Separator):
                     for path in paths.values():
                         stream = path.open('wb'); streams.append(stream); _write_header(stream, count)
                     stride = segment // 2
+                    interleave = np.empty((stride, 2), dtype='<f4')
                     border = stride if count > 2 * stride else 0
                     total = count + 2 * border
                     fade = segment // 10
@@ -216,7 +217,7 @@ class RoformerSeparator(Separator):
                             # Keep original gain/bandwidth and unity-gain reconstruction.
                             block[self.other_index] += original - block.sum(axis=0)
                             for stream, samples in zip(streams, block):
-                                _write_float_samples(stream, samples)
+                                _write_float_samples(stream, samples, interleave)
                             written_frames += right - left
                         accumulated[:, :, :-stride] = accumulated[:, :, stride:]
                         accumulated[:, :, -stride:] = 0

@@ -1,7 +1,7 @@
 """Benchmark the complete app recognition worker using original production models.
 
 Each sample starts a new process and app-data directory, so result-cache hits
-cannot replace recognition. Released, current and CPU rhythm runs have
+cannot replace recognition. Released, current and Core ML rhythm runs have
 isolated Core ML caches. Optional thread tests reuse the current graphs.
 No runtime policy is changed by this experiment.
 """
@@ -99,8 +99,8 @@ def worker(args):
         with contextlib.redirect_stdout(captured):
             studio = Studio(args.output / 'app-data', args.ffmpeg, args.source, args.models)
             studio.presentation = 'mac'
-            if args.cpu_rhythm:
-                studio.set_rhythm_backend('cpu')
+            if args.coreml_rhythm:
+                studio.set_rhythm_backend('coreml')
             studio.analyze('powerful')
             studio.worker.join(1200)
             if studio.worker.is_alive():
@@ -119,7 +119,7 @@ def worker(args):
                 if line.startswith(prefix):
                     stages[name] = json.loads(line[len(prefix):])
         records = [record for runtime in runtimes for record in runtime.records]
-        verify_routing(records, result, args.backend, args.cpu_rhythm)
+        verify_routing(records, result, args.backend, args.code_root == ROOT and not args.coreml_rhythm)
         entry = {'total_seconds': elapsed, 'duration_seconds': result['duration'],
                  'first_chords_seconds': stages.get('worker', {}).get('first_chords_seconds', elapsed),
                  'result_sha256': hashlib.sha256(encoded).hexdigest(), 'stages': stages,
@@ -152,7 +152,7 @@ def main():
     parser.add_argument('--runs', type=int, default=2, help='Warm runs after the first invocation')
     parser.add_argument('--compare-threads', action='store_true',
                         help='Compare fallback thread counts instead of the CPU rhythm setting.')
-    parser.add_argument('--cpu-rhythm', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--coreml-rhythm', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--code-root', type=Path, default=ROOT, help=argparse.SUPPRESS)
     parser.add_argument('--cache', type=Path, help=argparse.SUPPRESS)
@@ -178,7 +178,7 @@ def main():
     if args.backend == 'coreml' and args.compare_threads:
         variants += [('threads2', ROOT, 2, 'current'), ('threads4', ROOT, 4, 'current')]
     elif args.backend == 'coreml':
-        variants.append(('cpu-rhythm', ROOT, 0, 'cpu-rhythm'))
+        variants.append(('coreml-rhythm', ROOT, 0, 'coreml-rhythm'))
     report = {'backend': args.backend, 'baseline_commit': BASELINE, 'macos': platform.mac_ver()[0], 'runs': [],
               'notes': ['Total app worker time includes input copying, model verification, inference and saving.',
                         'Every sample bypasses result reuse using new app data.',
@@ -195,8 +195,8 @@ def main():
                            '--models', str(args.models), '--output', str(out), '--ffmpeg', args.ffmpeg,
                            '--code-root', str(code), '--cache', str(args.output / 'cache' / cache),
                            '--threads', str(threads), '--backend', args.backend]
-                if name == 'cpu-rhythm':
-                    command.append('--cpu-rhythm')
+                if name == 'coreml-rhythm':
+                    command.append('--coreml-rhythm')
                 process = subprocess.run(command, capture_output=True, text=True, timeout=1250)
                 (args.output / (name + '-' + str(repeat) + '.log')).write_text(process.stdout + process.stderr)
                 if process.returncode:

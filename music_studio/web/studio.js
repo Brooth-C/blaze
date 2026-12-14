@@ -34,7 +34,7 @@ const statePollDelay=()=>macPresentation?(document.hidden?5000:busy?500:2000):75
 let savedRhythmBackend, rhythmSave, lastRhythmSavePoll=0;
 function syncRhythmBackend(backend,ticket){
     if(!macPresentation||rhythmSave||ticket<=lastRhythmSavePoll)return;
-    if(backend!=='default'&&backend!=='cpu')return;
+    if(backend!=='coreml'&&backend!=='cpu')return;
     if(savedRhythmBackend===backend)return;
     savedRhythmBackend=backend;
     $('rhythm-backend').value=backend;

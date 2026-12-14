@@ -17,7 +17,6 @@ class MelAccumulator:
     def __init__(self,window,filters):
         self.window,self.filters=window,filters
         self.buffer=np.empty(0,dtype=np.float32)
-        self.tail=np.empty(0,dtype=np.float32)
         self.features=[]
         self.samples=0
         self.initial=True
@@ -27,7 +26,6 @@ class MelAccumulator:
         pcm=np.asarray(pcm,dtype=np.float32)
         self.samples+=len(pcm)
         self.audible |= float(np.max(np.abs(pcm),initial=0))>1e-5
-        self.tail=np.concatenate((self.tail,pcm))[-513:].copy()
         self.buffer=np.concatenate((self.buffer,pcm))
         if self.initial:
             if len(self.buffer)<513:return
@@ -44,7 +42,8 @@ class MelAccumulator:
 
     def finish(self):
         if self.initial:return np.empty((0,128),dtype=np.float32)
-        self.buffer=np.concatenate((self.buffer,self.tail[-2::-1]))
+        # Each extraction keeps at least 1024 - 441 samples, enough for reflection.
+        self.buffer=np.concatenate((self.buffer,self.buffer[-513:-1][::-1]))
         self._extract()
         result=np.concatenate(self.features) if self.features else np.empty((0,128),dtype=np.float32)
         self.features.clear()
@@ -135,7 +134,13 @@ class RhythmDetector:
         if not filled.all():raise ValueError('Incomplete rhythm prediction.')
         beat=peak_times(predictions[0]);downbeat=peak_times(predictions[1])
         beat=beat[beat<duration]
-        if len(beat):downbeat=np.unique([beat[np.argmin(np.abs(beat-t))] for t in downbeat if t<duration])
+        if len(beat):
+            # Peaks are sorted. Break equal-distance ties toward the earlier beat.
+            times = downbeat[downbeat < duration]
+            index = np.searchsorted(beat, times)
+            left = beat[np.maximum(index - 1, 0)]
+            right = beat[np.minimum(index, len(beat) - 1)]
+            downbeat = np.unique(np.where(times - left <= right - times, left, right))
         else:downbeat=[]
         return self._result(beat,downbeat,duration)
 

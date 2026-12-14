@@ -353,7 +353,7 @@ class Analyzer:
                     break
                 if len(data) % 2:
                     raise ValueError('The decoded audio stream is incomplete.')
-                pcm = np.frombuffer(data, dtype='<i2').astype(np.float32) / 32768
+                pcm = np.divide(np.frombuffer(data, dtype='<i2'), 32768, dtype=np.float32)
                 start_sample = sample_count - len(context_tail)
                 sample_count += len(pcm)
                 new_pcm = pcm
@@ -361,11 +361,12 @@ class Analyzer:
                     rhythm.audio.feed(new_pcm)
                 if self.bundle.structured:
                     self.bundle.structured.feed(new_pcm)
-                pcm = np.concatenate((context_tail, new_pcm))
-                context_tail = pcm[-CHUNK//2:].copy()
+                pcm = np.concatenate((context_tail, new_pcm)) if context_tail.size else new_pcm
+                # All nonfinal reads contain at least half a context.
+                context_tail = new_pcm[-(CHUNK // 2):]
                 if sample_count / RATE > MAX_SECONDS:
                     raise ValueError('Choose media shorter than two hours.')
-                envelope = np.concatenate((envelope_tail, new_pcm))
+                envelope = np.concatenate((envelope_tail, new_pcm)) if envelope_tail.size else new_pcm
                 complete = len(envelope) // 256 * 256
                 envelope_tail = envelope[complete:].copy()
                 blocks = envelope[:complete].reshape(-1, 256)

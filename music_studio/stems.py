@@ -49,28 +49,42 @@ def waveform_to_spectrum(waveform):
     padded = np.pad(np.asarray(waveform, dtype=np.float32), ((0, 0), (0, padding)))
     padded = np.pad(padded, ((0, 0), (FFT // 2, FFT // 2)), mode='reflect')
     windows = np.lib.stride_tricks.sliding_window_view(padded, FFT, axis=-1)[:, ::HOP]
-    spectrum = np.fft.rfft(windows, norm='ortho', axis=-1).astype(np.complex64)
+    spectrum = np.fft.rfft(windows, norm='ortho', axis=-1).astype(np.complex64, copy=False)
     packed = np.stack((spectrum.real, spectrum.imag), axis=1).transpose(0, 1, 3, 2)
     packed = packed.reshape(1, 4, FFT // 2 + 1, -1)
+    del spectrum
     mean = float(packed.mean(dtype=np.float64))
     std = float(packed.std(dtype=np.float64, ddof=1))
-    return np.asarray((packed - mean) / (1e-5 + std), dtype=np.float32), mean, std, padding
+    packed -= mean
+    packed /= 1e-5 + std
+    return packed, mean, std, padding
 
 
 def spectrum_to_waveform(spectrum, mean, std, padding):
     """Reverse the official rectangular STFT with weighted sample counts."""
-    spectrum = np.asarray(spectrum, dtype=np.float32) * np.float32(std) + np.float32(mean)
-    sources = spectrum.reshape(4, 2, 2, FFT // 2 + 1, -1)
-    values = sources[:, :, 0] + 1j * sources[:, :, 1]
-    windows = np.fft.irfft(values.transpose(0, 1, 3, 2), n=FFT, norm='ortho').astype(np.float32)
-    length = (windows.shape[-2] - 1) * HOP + FFT
-    output = np.zeros((4, 2, length), dtype=np.float32)
-    counts = np.zeros(length, dtype=np.float32)
-    for index in range(windows.shape[-2]):
-        start = index * HOP
-        output[:, :, start:start + FFT] += windows[:, :, index]
-        counts[start:start + FFT] += 1
-    output /= np.maximum(counts, 1)[None, None]
+    sources = np.asarray(spectrum, dtype=np.float32).reshape(4, 2, 2, FFT // 2 + 1, -1)
+    values = np.empty(sources.shape[:2] + sources.shape[3:], dtype=np.complex64)
+    # Unscale directly into a private complex buffer. The model owns the input.
+    for channel, component in enumerate((values.real, values.imag)):
+        np.multiply(sources[:, :, channel], np.float32(std), out=component)
+        component += np.float32(mean)
+    del component
+    windows = np.fft.irfft(values.transpose(0, 1, 3, 2), n=FFT, norm='ortho').astype(np.float32, copy=False)
+    del values
+    frames = windows.shape[-2]
+    parts = FFT // HOP
+    blocks = frames + parts - 1
+    windows = windows.reshape(4, 2, frames, parts, HOP)
+    output = np.zeros((4, 2, blocks, HOP), dtype=np.float32)
+    counts = np.zeros(blocks, dtype=np.float32)
+    # Earlier windows contribute higher offsets to the same output block.
+    for part in range(parts - 1, -1, -1):
+        target = slice(part, part + frames)
+        output[:, :, target] += windows[:, :, :, part]
+        counts[target] += 1
+    output /= counts[None, None, :, None]
+    length = blocks * HOP
+    output = output.reshape(4, 2, length)
     return output[:, :, FFT // 2:length - FFT // 2 - padding]
 
 
@@ -83,12 +97,15 @@ def _write_header(stream, frames):
                              b'fact', 4, frames, b'data', size))
 
 
-def _write_float_samples(stream, samples):
+def _write_float_samples(stream, samples, packed=None):
     """Write channel-first samples as identical interleaved float32 WAV data."""
     channels, frames = samples.shape
     if not frames:
         return stream.write(b'')
-    packed = np.empty((frames, channels), dtype='<f4')
+    if packed is None:
+        packed = np.empty((frames, channels), dtype='<f4')
+    else:
+        packed = packed[:frames]
     for channel in range(channels):
         packed[:, channel] = samples[channel]
     return stream.write(memoryview(packed).cast('B'))
@@ -245,6 +262,7 @@ class Separator:
                     streams.append(stream)
                     _write_header(stream, frames)
                 stride = SEGMENT // 2
+                interleave = np.empty((stride, 2), dtype='<f4')
                 weight = np.concatenate((np.arange(1, SEGMENT // 2 + 1),
                                          np.arange(SEGMENT - SEGMENT // 2, 0, -1))).astype(np.float32)
                 weight /= weight.max()
@@ -256,13 +274,16 @@ class Separator:
                     audio = np.zeros((2, SEGMENT), dtype=np.float32)
                     audio[:, :count] = pcm[offset:offset + count].T
                     if deviation > 1e-8:
-                        audio[:, :count] = (audio[:, :count] - np.float32(mean)) / np.float32(deviation)
+                        audio[:, :count] -= np.float32(mean)
+                        audio[:, :count] /= np.float32(deviation)
                         features, feature_mean, feature_std, padding = waveform_to_spectrum(audio)
                         prediction = self._predict(features, cancel_event)
+                        del features
                         check_cancel(cancel_event)
                         if prediction.shape != (1, 4, 4, 2049, 338) or not np.isfinite(prediction).all():
                             raise ValueError('The stem model returned invalid audio.')
                         separated = spectrum_to_waveform(prediction[0], feature_mean, feature_std, padding)
+                        del prediction
                         separated *= np.float32(deviation)
                         separated += np.float32(mean)
                     else:
@@ -270,12 +291,16 @@ class Separator:
                         separated[2, :, :count] = audio[:, :count]
                     if separated.shape != (4, 2, SEGMENT) or not np.isfinite(separated).all():
                         raise ValueError('The stem model returned invalid audio.')
-                    accum[:, :, :count] += separated[:, :, :count] * weight[:count]
+                    separated[:, :, :count] *= weight[:count]
+                    accum[:, :, :count] += separated[:, :, :count]
+                    del separated
                     denominator[:count] += weight[:count]
                     written = min(stride, frames - offset)
-                    block = accum[:, :, :written] / denominator[None, None, :written]
+                    # Only the emitted prefix is disposable. Keep the overlap intact.
+                    block = accum[:, :, :written]
+                    block /= denominator[None, None, :written]
                     for index, stream in enumerate(streams):
-                        _write_float_samples(stream, block[index])
+                        _write_float_samples(stream, block[index], interleave)
                     accum[:, :, :-stride] = accum[:, :, stride:]
                     accum[:, :, -stride:] = 0
                     denominator[:-stride] = denominator[stride:]

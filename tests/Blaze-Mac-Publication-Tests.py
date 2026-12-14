@@ -16,7 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = 'Brooth-C/blaze'
 SOURCE = 'a' * 40
-TAG = 'macos-v0.19.8'
+TAG = 'macos-v0.19.9'
 ASSET = 'Blaze-Mac-arm64.zip'
 
 
@@ -41,8 +41,8 @@ class MacPublicationTests(unittest.TestCase):
         feed = self.directory / 'artifacts/mac-appcast.xml'
         feed.write_bytes(b'signed stable Mac appcast fixture')
         self.feed_metadata = {'name': feed.name, 'size': feed.stat().st_size, 'digest': 'sha256:' + hashlib.sha256(feed.read_bytes()).hexdigest(), 'state': 'uploaded'}
-        (self.directory / 'docs/RELEASE-0.19.8.md').write_text(
-            '# Blaze for Mac 0.19.8\n\nVerified Practice release.\n', encoding='utf-8')
+        (self.directory / 'docs/RELEASE-0.19.9.md').write_text(
+            '# Blaze for Mac 0.19.9\n\nVerified Practice release.\n', encoding='utf-8')
         self.metadata = {
             'id': 42, 'tag_name': TAG, 'target_commitish': SOURCE,
             'draft': False, 'prerelease': False,

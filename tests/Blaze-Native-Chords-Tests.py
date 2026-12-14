@@ -21,6 +21,13 @@ def blocks(scores, size=128):
         yield rows, tops
 
 
+class DecoderAvailability(unittest.TestCase):
+    def test_older_decoder_without_candidate_selector_uses_portable_path(self):
+        with patch.object(native_chords, '_decoder', return_value=object()), \
+                patch.object(native_chords, '_candidate_selector', return_value=None):
+            self.assertFalse(native_chords.available())
+
+
 class NativeChords(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

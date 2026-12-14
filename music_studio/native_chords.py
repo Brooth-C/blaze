@@ -61,7 +61,9 @@ def _candidate_selector():
 
 
 def available():
-    return _decoder() is not None
+    # A source checkout may still have the older decoder-only library.
+    # Use the portable path unless both entry points are present.
+    return _decoder() is not None and _candidate_selector() is not None
 
 
 def top_candidates(scores, beam=BEAM):

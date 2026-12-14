@@ -198,13 +198,20 @@ def _project(filters: np.ndarray, spectrum: np.ndarray, rows=None) -> np.ndarray
     # Keep those frame boundaries: one-frame reductions may use a different
     # NumPy summation path, so changing the final block could change rounding.
     output = np.empty((len(filters), spectrum.shape[1]), np.complex64)
-    # Use the original row allocation and reduction layout on every platform.
-    for row, coefficients in enumerate(filters):
-        indices = np.flatnonzero(coefficients)
+    if rows is None:
+        rows = _projection_rows(filters)
+    for row_ids, indices, coefficients in rows:
         for start in range(0, spectrum.shape[1], 512):
-            output[row, start:start + 512] = np.sum(
-                coefficients[indices, None] * spectrum[indices, start:start + 512],
-                axis=0, dtype=np.complex64)
+            block = spectrum[:, start:start + 512]
+            # Partial blocks can select a different SIMD reduction on Apple
+            # Silicon. Keep their original per-row layout and summation order.
+            if block.shape[1] < 256:
+                for row, bins in zip(row_ids, indices):
+                    output[row, start:start + 512] = np.sum(
+                        filters[row, bins, None] * block[bins], axis=0, dtype=np.complex64)
+            else:
+                output[row_ids, start:start + 512] = np.sum(
+                    coefficients * block[indices], axis=1, dtype=np.complex64)
     return output
 
 
@@ -217,10 +224,10 @@ def _response(y: np.ndarray, filters: np.ndarray, nfft: int, hop: int,
         check()
         if magnitude_only:
             spectrum = np.abs(spectrum)
-        projected = np.abs(_project(filters, spectrum, rows))
+        projected = _project(filters, spectrum, rows)
         count = min(projected.shape[1], result.shape[1] - start)
         if count > 0:
-            result[:, start:start + count] = projected[:, :count]
+            np.absolute(projected[:, :count], out=result[:, start:start + count])
     return result
 
 
@@ -322,24 +329,26 @@ class PortableLVFrontend:
             for _ in range(early):
                 y, hop = down(y), hop // 2
             offset = full_count
-            for basis, nfft in full_filters:
+            for index, (basis, nfft) in enumerate(full_filters):
                 check()
                 offset -= len(basis)
                 _response(y, basis, nfft, hop, np.ones(nfft),
                           destination=result[:, offset:offset + len(basis)].T, check=check)
                 result[:, offset:offset + len(basis)] /= scale[offset:offset + len(basis)]
-                y, hop = down(y), hop // 2
+                if index + 1 < len(full_filters):
+                    y, hop = down(y), hop // 2
             result.flush()
             return result
-        pseudo = _response(y, pseudo_basis, pseudo_fft, 512, _hann(pseudo_fft), True)
+        pseudo = _response(y, pseudo_basis, pseudo_fft, 512, _hann(pseudo_fft), True, check=check)
         pseudo /= np.sqrt(pseudo_fft)
         hop = 512
         for _ in range(early):
-            y, hop = self._down(y), hop // 2
+            y, hop = self._down(y, check=check), hop // 2
         responses = []
-        for basis, nfft in full_filters:
-            responses.append(_response(y, basis, nfft, hop, np.ones(nfft)))
-            y, hop = self._down(y), hop // 2
+        for index, (basis, nfft) in enumerate(full_filters):
+            responses.append(_response(y, basis, nfft, hop, np.ones(nfft), check=check))
+            if index + 1 < len(full_filters):
+                y, hop = self._down(y, check=check), hop // 2
         frame_count = min(pseudo.shape[-1], *(response.shape[-1] for response in responses))
         full = np.concatenate([response[:, :frame_count] for response in responses[::-1]], axis=0)
         full /= scale[:, None]

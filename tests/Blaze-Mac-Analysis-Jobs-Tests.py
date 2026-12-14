@@ -91,7 +91,7 @@ class AnalysisJobsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             studio.set_rhythm_backend('cpu')
         studio.presentation = 'mac'
-        self.assertEqual(studio.state_snapshot()['rhythmBackend'], 'default')
+        self.assertEqual(studio.state_snapshot()['rhythmBackend'], 'cpu')
         studio.set_rhythm_backend('cpu')
         self.assertEqual(json.loads(path.read_text())['appearance'], 'dark')
         studio.set_appearance('light')
@@ -104,12 +104,16 @@ class AnalysisJobsTests(unittest.TestCase):
         self.assertEqual(restarted.appearance, 'light')
         self.assertEqual(restarted.state_snapshot()['rhythmBackend'], 'cpu')
         with patch.object(Path, 'replace', side_effect=OSError('disk full')), self.assertRaises(OSError):
-            restarted.set_rhythm_backend('default')
+            restarted.set_rhythm_backend('coreml')
         self.assertFalse(path.with_suffix('.tmp').exists())
         self.assertEqual(restarted.state_snapshot()['rhythmBackend'], 'cpu')
         self.assertEqual(json.loads(path.read_text())['rhythmBackend'], 'cpu')
-        restarted.set_rhythm_backend('default')
-        self.assertEqual(json.loads(path.read_text()), {'appearance': 'light'})
+        restarted.set_rhythm_backend('coreml')
+        self.assertEqual(json.loads(path.read_text()), {'appearance': 'light', 'rhythmBackend': 'coreml'})
+        restored = Studio(self.root / 'data', 'ffmpeg')
+        self.addCleanup(restored.close)
+        restored.presentation = 'mac'
+        self.assertEqual(restored.state_snapshot()['rhythmBackend'], 'coreml')
 
     def test_processor_choice_is_captured_when_analysis_is_requested(self):
         loading, resume = threading.Event(), threading.Event()
@@ -121,17 +125,16 @@ class AnalysisJobsTests(unittest.TestCase):
             return BUNDLE
         with patch('music_studio.server.ModelBundle', side_effect=load), \
                 patch('music_studio.server.Analyzer', self.controlled()):
-            self.studio.set_rhythm_backend('cpu')
             self.studio.analyze('powerful')
             self.assertTrue(loading.wait(3))
-            self.studio.set_rhythm_backend('default')
+            self.studio.set_rhythm_backend('coreml')
             resume.set()
             self.assertTrue(self.entered.wait(3))
             self.assertEqual(self.studio.analyzer.rhythm_backend, 'cpu')
             self.finish()
             self.studio.store.clear_cache()
             self.start()
-            self.assertIsNone(getattr(self.studio.analyzer, 'rhythm_backend', None))
+            self.assertEqual(self.studio.analyzer.rhythm_backend, 'coreml')
             self.finish()
 
     def test_saved_result_skips_analyzer_and_keeps_saved_corrections(self):

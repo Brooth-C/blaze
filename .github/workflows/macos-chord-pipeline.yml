@@ -63,7 +63,7 @@ jobs:
           BLAZE_REQUIRE_NATIVE_CHORDS: '1'
         run: |
           python tools/benchmark_macos_chord_pipeline.py --source 'build/chord-pipeline/Benchmark session.wav' --models build/chord-pipeline/models --ffmpeg "$PWD/tools/macos_decoder/output/bin/ffmpeg" --output build/chord-pipeline/results --runs 2
-          for log in build/chord-pipeline/results/{current,cpu-rhythm}-*/worker.log; do
+          for log in build/chord-pipeline/results/{current,coreml-rhythm}-*/worker.log; do
             grep -Fx 'BLAZE_CHORD_DECODER rust' "$log"
           done
       - uses: actions/upload-artifact@v7.0.2

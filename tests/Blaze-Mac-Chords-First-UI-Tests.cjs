@@ -92,11 +92,11 @@ async function preview(){
  };
  await page.evaluate(()=>window.BlazeMac.navigate('explore'));
  await openProcessor('explore');
- assert.equal(await processor.inputValue(),'default');
+ assert.equal(await processor.inputValue(),'cpu');
  await page.route('**/api/rhythm-backend',route=>route.fulfill({status:503,json:{error:'Unavailable'}}),{times:1});
- await processor.selectOption('cpu');
+ await processor.selectOption('coreml');
  await page.waitForFunction(()=>!document.getElementById('rhythm-backend').disabled);
- assert.equal(await processor.inputValue(),'default');
+ assert.equal(await processor.inputValue(),'cpu');
  assert.match(await page.locator('#rhythm-backend-message').textContent(),/Could not save/);
 
  // Hold an authentic snapshot until the preference has been saved.
@@ -110,15 +110,15 @@ async function preview(){
  },{times:1});
  await page.evaluate(()=>{window.delayedPoll=refresh();});
  await fetched;
- await processor.selectOption('cpu');
+ await processor.selectOption('coreml');
  await page.waitForFunction(()=>!document.getElementById('rhythm-backend').disabled);
  releasePoll();await page.evaluate(()=>window.delayedPoll);
- assert.equal(await processor.inputValue(),'cpu','An old state request reverted a newer preference');
- assert.equal((await api('/api/state')).rhythmBackend,'cpu');
+ assert.equal(await processor.inputValue(),'coreml','An old state request reverted a newer preference');
+ assert.equal((await api('/api/state')).rhythmBackend,'coreml');
  await page.reload();
  await page.waitForFunction(()=>window.BlazeMacPractice?.snapshot().visible&&window.BlazeMacStudio.snapshot().waveformReady);
  await openProcessor('studio');
- assert.equal(await processor.inputValue(),'cpu');
+ assert.equal(await processor.inputValue(),'coreml');
  await page.locator('#close-settings').click();
  // With playback paused, progress must wake up on the state transition and
  // must disappear on cancellation even when no preview has arrived.
@@ -138,7 +138,7 @@ async function preview(){
  const pendingState=page.waitForRequest(request=>new URL(request.url()).searchParams.has('afterAnalysis'));
  await page.locator('#practice-analyze').click();
  await pendingState;fs.writeFileSync(path.join(data,'show-chords'),'ready');await preview();
- assert.equal(fs.readFileSync(path.join(data,'processor'),'utf8'),'cpu','The selected processor did not reach the analysis worker');
+ assert.equal(fs.readFileSync(path.join(data,'processor'),'utf8'),'coreml','The selected processor did not reach the analysis worker');
  assert.equal(await page.locator('#practice-current-chord strong').textContent(),'C');
  assert.equal(await page.evaluate(()=>window.BlazeMacPractice.snapshot().guideMode),'piano');
  // Piano phrasing holds a tiny passing detection, while Detected retains it.
@@ -231,7 +231,7 @@ async function preview(){
   await route.fulfill({response});
  },{times:1});
  await openProcessor('studio');
- await processor.selectOption('default');await saveReceived;
+ await processor.selectOption('cpu');await saveReceived;
  await page.locator('#close-settings').click();
  await page.locator('#practice-analyze').click();
  assert.equal(await page.evaluate(()=>analysisRequested),true);

@@ -61,9 +61,17 @@ def istft(spec: np.ndarray, n_fft: int, hop_length: int, length: int) -> np.ndar
     # order. Summing groups first would change floating-point overlap results.
     for first in range(0, n_frames, 256):
         frames = np.fft.irfft(spec[:, first:first+256], n=n_fft, axis=0) * window[:, None]
-        for index in range(frames.shape[1]):
-            offset = (first+index)*hop_length
-            signal[offset:offset+n_fft] += frames[:, index]
+        if n_fft % hop_length == 0:
+            # Earlier frames contribute higher window offsets at the same sample.
+            width = frames.shape[1] * hop_length
+            for part in range(n_fft - hop_length, -1, -hop_length):
+                start = first * hop_length + part
+                target = signal[start:start + width].reshape(-1, hop_length)
+                target += frames[part:part + hop_length].T
+        else:
+            for index in range(frames.shape[1]):
+                offset = (first + index) * hop_length
+                signal[offset:offset + n_fft] += frames[:, index]
     envelope = overlap_envelope(n_fft, hop_length, n_frames)
     # Slice BEFORE dividing: the first and last n_fft/2 samples have partial
     # window coverage (the envelope is exactly 0 at sample 0 for a periodic

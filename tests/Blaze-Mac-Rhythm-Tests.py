@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import onnxruntime as ort
@@ -18,6 +18,18 @@ from music_studio.stem_runtime import StemRuntime
 
 
 class RhythmSessions(unittest.TestCase):
+    def test_downbeats_snap_to_earlier_tie_and_exclude_end_of_song(self):
+        detector = RhythmDetector.__new__(RhythmDetector)
+        detector.audio = Mock(audible=True)
+        detector.audio.finish.return_value = np.zeros((400, 128), np.float32)
+        detector._predict = Mock(return_value=np.zeros((2, 1, 412), np.float32))
+        detector.manifest = dict(name='', version='', source='', license='', network={'sha256': ''})
+        peaks = [np.array([1., 3., 5., 7., 9.]), np.array([.2, .4, 4., 7.5, 8.])]
+        with patch('music_studio.rhythm.peak_times', side_effect=peaks):
+            result = detector.finish(8.)
+        self.assertEqual(result['beats'], [1., 3., 5., 7.])
+        self.assertEqual(result['downbeats'], [1., 3., 7.])
+
     def test_streamed_mel_preserves_original_reflection_at_chunk_boundaries(self):
         rng = np.random.default_rng(947)
         window = np.hanning(1025)[:-1].astype(np.float32)
