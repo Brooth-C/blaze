@@ -6,18 +6,54 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from music_studio.rhythm import RhythmDetector
+from music_studio.rhythm import MelAccumulator, RhythmDetector
 from music_studio.stem_runtime import StemRuntime
 
 
 class RhythmSessions(unittest.TestCase):
+    def test_downbeats_snap_to_earlier_tie_and_exclude_end_of_song(self):
+        detector = RhythmDetector.__new__(RhythmDetector)
+        detector.audio = Mock(audible=True)
+        detector.audio.finish.return_value = np.zeros((400, 128), np.float32)
+        detector._predict = Mock(return_value=np.zeros((2, 1, 412), np.float32))
+        detector.manifest = dict(name='', version='', source='', license='', network={'sha256': ''})
+        peaks = [np.array([1., 3., 5., 7., 9.]), np.array([.2, .4, 4., 7.5, 8.])]
+        with patch('music_studio.rhythm.peak_times', side_effect=peaks):
+            result = detector.finish(8.)
+        self.assertEqual(result['beats'], [1., 3., 5., 7.])
+        self.assertEqual(result['downbeats'], [1., 3., 7.])
+
+    def test_streamed_mel_preserves_original_reflection_at_chunk_boundaries(self):
+        rng = np.random.default_rng(947)
+        window = np.hanning(1025)[:-1].astype(np.float32)
+        # One active bin per band makes the expected projection independent of
+        # BLAS dispatch for different chunk sizes.
+        filters = np.zeros((513, 128), dtype=np.float32)
+        filters[np.arange(128) * 4, np.arange(128)] = 1
+        for size in (0, 512, 513, 514, 952, 953, 22050 + 27):
+            pcm = rng.uniform(-1, 1, size).astype(np.float32)
+            for step in (1, 513, 110592):
+                with self.subTest(size=size, step=step):
+                    accumulator = MelAccumulator(window, filters)
+                    for start in range(0, size, step):
+                        accumulator.feed(pcm[start:start + step])
+                    actual = accumulator.finish()
+                    if size < 513:
+                        self.assertEqual(actual.shape, (0, 128))
+                        continue
+                    padded = np.pad(pcm, 512, mode='reflect')
+                    frames = np.lib.stride_tricks.sliding_window_view(padded, 1024)[::441]
+                    magnitude = (np.abs(np.fft.rfft(frames * window, axis=1)) / 32).astype(np.float32)
+                    expected = np.log1p(1000 * (magnitude @ filters)).astype(np.float32)
+                    np.testing.assert_array_equal(actual, expected)
+
     def test_exact_chunks_reuse_one_session_and_release_changed_shapes(self):
         detector = RhythmDetector.__new__(RhythmDetector)
         detector.runtime = Mock(backend='coreml')
@@ -31,7 +67,9 @@ class RhythmSessions(unittest.TestCase):
         detector._predict(chunk)
         detector._predict(chunk)
         self.assertEqual(detector.runtime.session.call_count, 1)
-        np.testing.assert_array_equal(first.run.call_args.args[1]['spect'], chunk[None])
+        model_input = first.run.call_args.args[1]['spect']
+        np.testing.assert_array_equal(model_input, chunk[None])
+        self.assertTrue(np.shares_memory(model_input, chunk))
         detector._predict(chunk[:201])
         detector.runtime.finish.assert_any_call(first)
         self.assertEqual(detector.runtime.session.call_args.kwargs['free_dimensions'], {'frames':201})

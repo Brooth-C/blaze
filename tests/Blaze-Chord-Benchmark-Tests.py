@@ -5,7 +5,24 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from benchmark_macos_chord_pipeline import compare_results
+from benchmark_macos_chord_pipeline import compare_results, verify_routing
+
+
+class ProviderRouting(unittest.TestCase):
+    def test_cpu_override_only_applies_to_rhythm(self):
+        result = {'rhythm_model_sha256': 'beat', 'model': {'frontend_sha256': 'cqt'}}
+        def graph(sha, backend):
+            providers = ['CPUExecutionProvider']
+            if backend == 'coreml':
+                providers.insert(0, 'CoreMLExecutionProvider')
+            return {'model_sha256': sha, 'requested_backend': backend, 'registered_providers': providers}
+        chords = [graph('cqt', 'cpu'), graph('ensemble', 'coreml')]
+        verify_routing(chords + [graph('beat', 'coreml')], result, 'coreml', False)
+        verify_routing(chords + [graph('beat', 'cpu')], result, 'coreml', True)
+        for invalid in (chords, chords + [graph('beat', 'coreml')],
+                        [graph('ensemble', 'cpu'), graph('beat', 'cpu')]):
+            with self.assertRaises(RuntimeError):
+                verify_routing(invalid, result, 'coreml', True)
 
 
 class ResultComparison(unittest.TestCase):

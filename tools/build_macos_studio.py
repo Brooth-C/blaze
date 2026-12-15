@@ -176,6 +176,20 @@ def run(*args):
     return process.stdout
 
 
+def build_chord_decoder(directory=ROOT / "music_studio"):
+    """Compile the dependency-free Rust decoder for the native Apple Silicon app."""
+    if (sys.platform != "darwin" or platform.machine() != "arm64"
+            or platform.mac_ver()[0].split(".")[0] != "26"):
+        raise RuntimeError("Build the native chord decoder on an Apple Silicon Mac running macOS 26.")
+    library = directory / "libblaze_chords.dylib"
+    print(run("rustc", "--version").strip())
+    run("rustc", "--edition=2021", "--crate-type=cdylib", "--crate-name=blaze_chords",
+        "--target=aarch64-apple-darwin", "-C", "opt-level=3",
+        ROOT / "music_studio/native/chord_decoder.rs", "-o", library)
+    run("/usr/bin/lipo", library, "-verify_arch", "arm64")
+    return library
+
+
 def decoder_entries(manifest):
     binaries = manifest.get("binaries")
     if isinstance(binaries, list):
@@ -348,7 +362,10 @@ def build(args):
         make_icon(ROOT / "docs/assets/blaze-logo.png", icon)
         tools = stage / "bin"
         tools.mkdir()
-        binaries = []
+        # Rebuild in the private stage so a developer's local library can
+        # never be shipped by mistake. PyInstaller signs BINARY entries.
+        chord_decoder = build_chord_decoder(stage)
+        binaries = [(str(chord_decoder), "music_studio")]
         for name, source in (("ffmpeg", args.ffmpeg), ("ffprobe", args.ffprobe),
                              ("node", args.node)):
             destination = tools / name
@@ -380,6 +397,12 @@ def build(args):
         shutil.copytree(args.external_notices, licenses / "External-tools")
         for name in ("LICENSE.txt", "THIRD-PARTY-NOTICES.md"):
             shutil.copy2(ROOT / name, licenses / name)
+        # rustc statically links its standard library into the chord decoder.
+        rust_docs = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
+        for pattern in ("COPYRIGHT*", "LICENSE-*"):
+            for notice in rust_docs.glob(pattern):
+                if notice.is_file():
+                    shutil.copy2(notice, licenses / ("Rust-" + notice.name))
         copy_python_notices(licenses, args.python_license, args.python_license_version)
         (licenses / "Blaze-Mac-Distribution.txt").write_text(
             "Blaze's license applies only to Blaze code. Each bundled dependency retains its own rights.\n"
@@ -401,6 +424,9 @@ def build(args):
                     "minimum_macos": "13.0", "signing": "ad-hoc; not notarized",
                     "models": assets, "stem_model": stem_assets, "tools": {},
                     "updater": {"framework": "Sparkle 2.10.1", "signed_updates": True}}
+        decoder = app / "Contents/Frameworks/music_studio" / chord_decoder.name
+        manifest["chord_decoder"] = {"file": decoder.name, "sha256": digest(decoder),
+                                     "bytes": decoder.stat().st_size}
         for name in ("ffmpeg", "ffprobe", "yt-dlp", "node"):
             binary = bundled_tools / name
             manifest["tools"][name] = {"sha256": digest(binary), "bytes": binary.stat().st_size}

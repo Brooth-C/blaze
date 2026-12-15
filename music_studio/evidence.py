@@ -8,6 +8,7 @@ that set, not a calibrated correctness probability. N and X remain separate.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import lru_cache
 
 import numpy as np
 
@@ -30,6 +31,26 @@ def _posterior(values, columns: int, name: str, frames: int | None = None) -> np
         raise ValueError(f'Each {name} row must sum to one.')
     # Remove only softmax floating point drift; never mutate callers' arrays.
     return array / totals[:, None]
+
+
+@lru_cache(maxsize=8)
+def _label_layout(original: tuple[str, ...]):
+    """Cache pitch-class groups and roots for the fixed chord vocabularies."""
+    normalized = [normalize(label) for label in original]
+    groups = {}
+    roots = []
+    for index, label in enumerate(normalized):
+        if label in ('N', 'X'):
+            key = ('sentinel', label)
+            roots.append(-1)
+        else:
+            key = ('notes', tuple(notes(label)))
+            roots.append(pitch(label.split(':', 1)[0]))
+        groups.setdefault(key, []).append(index)
+    indices = tuple(np.asarray(group, dtype=np.intp) for group in groups.values())
+    root_array = np.asarray(roots, dtype=np.int8)
+    root_array.setflags(write=False)
+    return indices, root_array
 
 
 def grouped_candidates(probabilities, labels: Sequence[str], bass_probabilities=None):
@@ -55,18 +76,7 @@ def grouped_candidates(probabilities, labels: Sequence[str], bass_probabilities=
     if not original or not all(isinstance(label, str) for label in original):
         raise ValueError('Labels must be a nonempty sequence of chord names.')
 
-    normalized = [normalize(label) for label in original]
-    groups = {}
-    roots = []
-    for index, label in enumerate(normalized):
-        if label in ('N', 'X'):
-            key = ('sentinel', label)
-            roots.append(-1)
-        else:
-            key = ('notes', tuple(notes(label)))
-            roots.append(pitch(label.split(':', 1)[0]))
-        groups.setdefault(key, []).append(index)
-    indices = [np.asarray(group, dtype=np.intp) for group in groups.values()]
+    indices, roots = _label_layout(tuple(original))
     posterior = _posterior(probabilities, len(original), 'Chord probabilities')
     bass = None if bass_probabilities is None else _posterior(
         bass_probabilities, 13, 'Bass probabilities', len(posterior))
@@ -83,7 +93,6 @@ def grouped_candidates(probabilities, labels: Sequence[str], bass_probabilities=
         mass, -2, axis=1)[:, -2]
     margin = confidence - second
 
-    roots = np.asarray(roots, dtype=np.int8)
     choices = np.empty(len(posterior), dtype=np.intp)
     for winner, group in enumerate(indices):
         members = np.flatnonzero(winning == winner)

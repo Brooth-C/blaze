@@ -158,6 +158,7 @@ class PianoSeparator(Separator):
                     for path in paths.values():
                         stream = path.open('wb'); streams.append(stream); _write_header(stream, count)
                     stride = SEGMENT // 2
+                    interleave = np.empty((stride, 2), dtype='<f4')
                     weight = np.minimum(np.arange(1, SEGMENT + 1), np.arange(SEGMENT, 0, -1)).astype(np.float32)
                     weight /= weight.max()
                     accumulated = np.zeros((len(self.outputs), 2, SEGMENT), dtype=np.float32)
@@ -183,7 +184,7 @@ class PianoSeparator(Separator):
                         written = min(stride, count - offset)
                         block = accumulated[:, :, :written] / denominator[None, None, :written]
                         for stream, samples in zip(streams, block):
-                            _write_float_samples(stream, samples)
+                            _write_float_samples(stream, samples, interleave)
                         accumulated[:, :, :-stride] = accumulated[:, :, stride:]
                         accumulated[:, :, -stride:] = 0
                         denominator[:-stride] = denominator[stride:]

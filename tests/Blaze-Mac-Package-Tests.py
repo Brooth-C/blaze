@@ -5,6 +5,7 @@ from http.server import SimpleHTTPRequestHandler
 import argparse
 import json
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -43,6 +44,12 @@ def main():
     decoder = tools / 'ffmpeg'
     assert args.arch in run('/usr/bin/lipo', '-archs', app / 'Contents/MacOS/Blaze').stdout
     run('/usr/bin/codesign', '--verify', '--deep', '--strict', app)
+    env = os.environ.copy()
+    if args.arch == 'arm64':
+        library = app / 'Contents/Frameworks/music_studio/libblaze_chords.dylib'
+        assert run('/usr/bin/lipo', '-archs', library).stdout.strip() == 'arm64'
+        run('/usr/bin/codesign', '--verify', '--strict', library)
+        env['BLAZE_REQUIRE_NATIVE_CHORDS'] = '1'
     for name in ('ffmpeg', 'ffprobe'):
         version = run(tools / name, '-version').stdout
         assert '--disable-gpl' in version and '--disable-nonfree' in version
@@ -90,7 +97,7 @@ def main():
     source_artwork = Path(__file__).resolve().parents[1] / 'android/app/src/main/res/drawable-nodpi'
     for name in ('piano', 'acoustic', 'jazz', 'sunset'):
         shutil.copy2(source_artwork / ('discovery_' + name + '.png'), artwork / (name + '.png'))
-    process = subprocess.Popen([str(binary), str(audio), '--ui-smoke', str(receipt_path)])
+    process = subprocess.Popen([str(binary), str(audio), '--ui-smoke', str(receipt_path)], env=env)
     try:
         process.wait(timeout=960)
     except subprocess.TimeoutExpired:
@@ -103,6 +110,10 @@ def main():
         if log.is_file(): print(log.read_text(encoding='utf-8')[-6000:], flush=True)
     assert process.returncode == 0, receipt
     assert receipt['ok'], receipt
+    if args.arch == 'arm64':
+        log = (work / 'ui-smoke-data/desktop.log').read_text(encoding='utf-8')
+        assert 'BLAZE_CHORD_DECODER rust' in log.splitlines(), 'Practice did not run the packaged Rust decoder.'
+        print('Packaged Practice used the signed arm64 Rust chord decoder.', flush=True)
     assert receipt['updates']['installed'] and receipt['updates']['signed_updates'], receipt
     assert receipt['chords_first']['visible_while_rhythm_running'] and receipt['chords_first']['playback_available'], receipt
     assert receipt['chords_first']['first_visible_seconds'] < receipt['chords_first']['complete_seconds'], receipt

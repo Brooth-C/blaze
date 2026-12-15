@@ -73,14 +73,18 @@ def estimate_tuning(y: np.ndarray, work_directory=None, check=lambda: None) -> f
     for _, spectrum in _spectral_blocks(y, 2048, 512, _hann(2048)):
         check()
         spectrum = np.abs(spectrum)
-        # Strict on the left, inclusive on the right: librosa.localmax tie rule.
-        gated = spectrum * (spectrum > .1 * np.max(spectrum, axis=0, keepdims=True))
-        maxima = np.zeros_like(gated, dtype=bool)
-        maxima[1:-1] = (gated[1:-1] > gated[:-2]) & (gated[1:-1] >= gated[2:])
-        maxima[-1] = gated[-1] > gated[-2]
-        frequencies = np.arange(spectrum.shape[0]) * 22050 / 2048
-        maxima &= ((frequencies >= 150) & (frequencies < 4000))[:, None]
+        # A peak must exceed the original full-spectrum threshold. Once it
+        # does, gating either neighbour to zero cannot change the comparison.
+        # Include neighbours just outside the pitch range at both boundaries.
+        first_bin = (150 * 2048 + 22050 - 1) // 22050
+        stop_bin = (4000 * 2048 + 22050 - 1) // 22050
+        band = spectrum[first_bin:stop_bin]
+        threshold = .1 * np.max(spectrum, axis=0, keepdims=True)
+        maxima = ((band > threshold) &
+                  (band > spectrum[first_bin - 1:stop_bin - 1]) &
+                  (band >= spectrum[first_bin + 1:stop_bin + 1]))
         bins, columns = np.nonzero(maxima)
+        bins += first_bin
         # Only accepted interior peaks contribute to tuning. Interpolate those
         # points with the original FP32 arithmetic, rather than every FFT bin.
         # The 150–4000 Hz gate excludes both gradient boundary cases.
@@ -213,10 +217,10 @@ def _response(y: np.ndarray, filters: np.ndarray, nfft: int, hop: int,
         check()
         if magnitude_only:
             spectrum = np.abs(spectrum)
-        projected = np.abs(_project(filters, spectrum, rows))
+        projected = _project(filters, spectrum, rows)
         count = min(projected.shape[1], result.shape[1] - start)
         if count > 0:
-            result[:, start:start + count] = projected[:, :count]
+            np.absolute(projected[:, :count], out=result[:, start:start + count])
     return result
 
 
@@ -318,24 +322,26 @@ class PortableLVFrontend:
             for _ in range(early):
                 y, hop = down(y), hop // 2
             offset = full_count
-            for basis, nfft in full_filters:
+            for index, (basis, nfft) in enumerate(full_filters):
                 check()
                 offset -= len(basis)
                 _response(y, basis, nfft, hop, np.ones(nfft),
                           destination=result[:, offset:offset + len(basis)].T, check=check)
                 result[:, offset:offset + len(basis)] /= scale[offset:offset + len(basis)]
-                y, hop = down(y), hop // 2
+                if index + 1 < len(full_filters):
+                    y, hop = down(y), hop // 2
             result.flush()
             return result
-        pseudo = _response(y, pseudo_basis, pseudo_fft, 512, _hann(pseudo_fft), True)
+        pseudo = _response(y, pseudo_basis, pseudo_fft, 512, _hann(pseudo_fft), True, check=check)
         pseudo /= np.sqrt(pseudo_fft)
         hop = 512
         for _ in range(early):
-            y, hop = self._down(y), hop // 2
+            y, hop = self._down(y, check=check), hop // 2
         responses = []
-        for basis, nfft in full_filters:
-            responses.append(_response(y, basis, nfft, hop, np.ones(nfft)))
-            y, hop = self._down(y), hop // 2
+        for index, (basis, nfft) in enumerate(full_filters):
+            responses.append(_response(y, basis, nfft, hop, np.ones(nfft), check=check))
+            if index + 1 < len(full_filters):
+                y, hop = self._down(y, check=check), hop // 2
         frame_count = min(pseudo.shape[-1], *(response.shape[-1] for response in responses))
         full = np.concatenate([response[:, :frame_count] for response in responses[::-1]], axis=0)
         full /= scale[:, None]

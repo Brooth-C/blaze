@@ -56,6 +56,21 @@ class RoformerTests(unittest.TestCase):
                 if len(expected)<length:expected=np.pad(expected,(0,length-len(expected)))
                 self.assertEqual(istft(spec,fft,hop,length).tobytes(),expected.tobytes())
 
+    def test_inverse_packed_input_matches_original_complex_conversion(self):
+        from music_studio.roformer_transform import istft
+        rng = np.random.default_rng(41)
+        backing = rng.normal(size=(130, 301, 4)).astype(np.float32)
+        backing[::8, ::3, :] = -0.0
+        for packed in (backing[..., :2], backing[:, ::2, :2],
+                       backing[..., ::2], backing[..., :2].astype(np.float64)):
+            packed.setflags(write=False)
+            pairs = packed.reshape(65, 2, -1, 2).transpose(1, 0, 2, 3)
+            spectra = pairs[..., 0] + 1j * pairs[..., 1]
+            length = (packed.shape[1] - 1) * 32
+            expected = np.stack([istft(channel, 128, 32, length) for channel in spectra])
+            actual = istft_bands_last(packed, 2, 128, 32, length)
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+
     def test_blocked_spectral_packing_preserves_chunk_boundaries_and_stereo_values(self):
         rng = np.random.default_rng(185)
         for length, hop in ((255*512,512),(256*512,512),(257*512,512),(882000,512),(485100,441)):
