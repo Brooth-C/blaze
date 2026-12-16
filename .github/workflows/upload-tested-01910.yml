@@ -1,0 +1,27 @@
+name: Stage verified 0.19.10 manual release
+on:
+  push:
+    branches: [release/upload-01910]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  stage:
+    if: github.repository == 'Brooth-C/blaze'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: Brooth-C/blaze
+    steps:
+      - name: Verify source and upload exact files to draft only
+        run: |
+          set -euo pipefail
+          sha=4e4122045a9b42cfeb7a4abbc513094084811d94
+          gh api repos/Brooth-C/blaze/actions/runs/49704274108 | jq -e --arg sha "$sha" '.head_sha==$sha and .head_branch=="main" and .conclusion=="success"'
+          gh api repos/Brooth-C/blaze/releases/484531285 | jq -e --arg sha "$sha" '.draft and .tag_name=="macos-v0.19.10" and .target_commitish==$sha'
+          gh run download 49704274108 --name Blaze-Mac-arm64
+          gh release download macos-v0.19.8 -p mac-appcast.xml
+          echo '1cb1edc1b42569cc6e78b572364439563becffb5cdd9f2cbdb55e0715458dcd7  Blaze-Mac-arm64.zip' | sha256sum -c
+          echo 'c5fece029bbf901b9a1903d9daec97e952b161c3ba2ad2d01e137705a2a155ae  mac-appcast.xml' | sha256sum -c
+          gh release upload macos-v0.19.10 Blaze-Mac-arm64.zip mac-appcast.xml
