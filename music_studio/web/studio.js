@@ -31,7 +31,7 @@ function updatePlayback(){window.BlazeDesktop?.updatePlayer();$('previous').setA
 function applyResult(value){result=value;if(globalThis.BlazePracticeEngine)window.dispatchEvent(new Event('blaze-mac-analysis-changed'));flowMap=BlazeFlow.build(result,result?.rhythm_correction);flowGroup=-1;populateRhythm();current=indexAt(media.currentTime);$('empty-wave').hidden=!!result||!!sourceName;$('key').textContent=(result?.key||'—');$('bpm').textContent=result?.rhythm_correction?.mode==='grid'?result.rhythm_correction.bpm+' (manual)':(result?.tempo_bpm?String(result.tempo_bpm):'—');$('duration').textContent=time(result?.duration||media.duration);$('edit').disabled=!result||result.analysis_stage==='chords';$('export-json').disabled=!result;$('export-csv').disabled=!result;$('model-info').textContent=result?`${result.model.name} · ${result.analysis_seconds}s analysis · N: no chord · results and corrections saved locally`:'Ready for local music analysis.';cards();wave();diagram();timeline();songDetails();paintFlow();}
 const macPresentation=document.documentElement.dataset.presentation==='mac';
 const statePollDelay=()=>macPresentation?(document.hidden?5000:busy?500:2000):750;
-let savedRhythmBackend, rhythmSave, lastRhythmSavePoll=0;
+let displayedRevision, savedRhythmBackend, rhythmSave, lastRhythmSavePoll=0;
 function syncRhythmBackend(backend,ticket){
     if(!macPresentation||rhythmSave||ticket<=lastRhythmSavePoll)return;
     if(backend!=='coreml'&&backend!=='cpu')return;
@@ -65,16 +65,30 @@ async function refresh(afterAnalysis){
     const ticket=++statePollSerial;
     clearTimeout(studioTimer);
     try {
-        const route=Number.isSafeInteger(afterAnalysis)?'/api/state?afterAnalysis='+afterAnalysis:'/api/state';
+        const params=new URLSearchParams();
+        if(Number.isSafeInteger(afterAnalysis))params.set('afterAnalysis',afterAnalysis);
+        if(macPresentation&&result&&lastResultId&&Number.isSafeInteger(displayedRevision)){
+            params.set('knownAnalysis',displayedRevision);
+        }
+        const route='/api/state'+(params.toString()?'?'+params:'');
         const state=await api(route);
         if(ticket!==statePollSerial)return;
         if(Number.isSafeInteger(state.sourceRevision)&&Number.isSafeInteger(sourceRevision)&&state.sourceRevision<sourceRevision){
             studioTimer=setTimeout(refresh,statePollDelay());
             return;
         }
+        if(state.resultUnchanged){
+            if(!result||!lastResultId||state.analysisRevision!==displayedRevision){
+                displayedRevision=undefined;
+                studioTimer=setTimeout(refresh,0);
+                return;
+            }
+            state.result=result;
+        }
+        displayedRevision=state.analysisRevision;
         syncRhythmBackend(state.rhythmBackend,ticket);
         const busyChanged=busy!==state.busy,previousResult=result;
-        if(firstStudioState){firstStudioState=false;if(state.name)showSection('studio');}busy=state.busy;analysisTask=state.analysisTask||null;$('status').textContent=state.progress;$('cancel').hidden=!busy;$('analyze').disabled=busy||analysisRequested||!state.name;$('import').disabled=analysisBlocksSelection()||importing;if(state.name!==sourceName||(state.name&&state.sourceRevision!==sourceRevision)){sourceRevision=state.sourceRevision;sourceName=state.name;if(!state.result&&result)applyResult(null);$('empty-wave').hidden=!!sourceName;$('error').hidden=true;$('filename').textContent=sourceName||'Your music, on your device';media.pause();if(sourceName)media.src='/media?token='+encodeURIComponent(token)+'&revision='+mediaSession+'-'+(++mediaRevision)+(Number.isSafeInteger(state.sourceRevision)?'&sourceRevision='+state.sourceRevision:'');else media.removeAttribute('src');media.classList.toggle('audio-only',state.mediaKind?state.mediaKind!=='video':state.discoveryItem?state.discoveryItem.kind!=='video':!/\.(mp4|webm|mkv|mov|m4v)$/i.test(sourceName));media.controls=!media.classList.contains('audio-only');media.load();loopStart=loopEnd=null;updateLoop();$('preview-title').textContent=media.classList.contains('audio-only')?'Audio':'Video Preview';$('audio-preview').hidden=!media.classList.contains('audio-only');$('audio-preview').textContent='♫ Local audio · '+sourceName;window.BlazeDesktop?.mediaChanged(state);}const identity=state.result?JSON.stringify([state.result.analysis_id,state.result.analysis_seconds,state.result.analysis_stage,state.result.rhythm_status,state.result.chords.filter(e=>e.edited),state.result.rhythm_correction]):'';if(identity!==lastResultId){lastResultId=identity;applyResult(state.result);}if(!state.name)media.classList.add('audio-only');if(state.error)failure(Error(state.error));
+        if(firstStudioState){firstStudioState=false;if(state.name)showSection('studio');}busy=state.busy;analysisTask=state.analysisTask||null;$('status').textContent=state.progress;$('cancel').hidden=!busy;$('analyze').disabled=busy||analysisRequested||!state.name;$('import').disabled=analysisBlocksSelection()||importing;if(state.name!==sourceName||(state.name&&state.sourceRevision!==sourceRevision)){sourceRevision=state.sourceRevision;sourceName=state.name;if(!state.result&&result)applyResult(null);$('empty-wave').hidden=!!sourceName;$('error').hidden=true;$('filename').textContent=sourceName||'Your music, on your device';media.pause();if(sourceName)media.src='/media?token='+encodeURIComponent(token)+'&revision='+mediaSession+'-'+(++mediaRevision)+(Number.isSafeInteger(state.sourceRevision)?'&sourceRevision='+state.sourceRevision:'');else media.removeAttribute('src');media.classList.toggle('audio-only',state.mediaKind?state.mediaKind!=='video':state.discoveryItem?state.discoveryItem.kind!=='video':!/\.(mp4|webm|mkv|mov|m4v)$/i.test(sourceName));media.controls=!media.classList.contains('audio-only');media.load();loopStart=loopEnd=null;updateLoop();$('preview-title').textContent=media.classList.contains('audio-only')?'Audio':'Video Preview';$('audio-preview').hidden=!media.classList.contains('audio-only');$('audio-preview').textContent='♫ Local audio · '+sourceName;window.BlazeDesktop?.mediaChanged(state);}const identity=state.resultUnchanged?lastResultId:state.result?JSON.stringify([state.result.analysis_id,state.result.analysis_seconds,state.result.analysis_stage,state.result.rhythm_status,state.result.chords.filter(e=>e.edited),state.result.rhythm_correction]):'';if(identity!==lastResultId){lastResultId=identity;applyResult(state.result);}if(!state.name)media.classList.add('audio-only');if(state.error)failure(Error(state.error));
         // Starting or cancelling before a preview can leave the result unchanged.
         // Wake a paused Practice screen even when applyResult didn't run.
         if(macPresentation&&busyChanged&&previousResult===result){

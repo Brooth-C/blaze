@@ -91,7 +91,7 @@ class Studio:
         self.analysis_revision += 1
         self.analysis_changed.notify_all()
 
-    def state_snapshot(self, after=None):
+    def state_snapshot(self, after=None, known_analysis=None):
         """Wait for the next Mac analysis transition, with a progress heartbeat."""
         with self.analysis_changed:
             if self.presentation == 'mac' and str(self.analysis_revision) == after and self.state['busy']:
@@ -104,6 +104,11 @@ class Studio:
             if self.presentation == 'mac':
                 state['analysisRevision'] = self.analysis_revision
                 state['rhythmBackend'] = self.rhythm_backend
+                # Progress heartbeats only need job metadata. Always return the
+                # full result to new clients and after selection, edits or refinement.
+                if known_analysis == str(self.analysis_revision) and state['result'] is not None:
+                    del state['result']
+                    state['resultUnchanged'] = True
             return state
 
     def open_local_file(self, selected):
@@ -685,8 +690,10 @@ def create_server(studio, port=0):
                     self.json({'error': 'This discovery request expired or is unavailable. Try again.'}, 400)
                 return
             if path == '/api/state':
-                after = parse_qs(urlsplit(self.path).query).get('afterAnalysis', [None])[0]
-                self.json(studio.state_snapshot(after))
+                params = parse_qs(urlsplit(self.path).query)
+                after = params.get('afterAnalysis', [None])[0]
+                known = params.get('knownAnalysis', [None])[0]
+                self.json(studio.state_snapshot(after, known))
                 return
             if path == '/api/appearance':
                 self.json({'appearance': studio.appearance})
@@ -902,16 +909,19 @@ def create_server(studio, port=0):
                 elif path == '/api/cancel':
                     studio.cancel_analysis()
                 elif path == '/api/edit':
-                    if studio.state['result'] is None:
-                        raise ValueError('Analyse a recording first.')
-                    if studio.state['result'].get('analysis_stage') == 'chords':
-                        raise ValueError('Chord timing is still preliminary. Finish rhythm analysis before editing chords.')
-                    studio.state['result'] = studio.store.edit(studio.state['result'], body.get('index'), body.get('chord', ''))
+                    with studio.lock:
+                        if studio.state['result'] is None:
+                            raise ValueError('Analyse a recording first.')
+                        if studio.state['result'].get('analysis_stage') == 'chords':
+                            raise ValueError('Chord timing is still preliminary. Finish rhythm analysis before editing chords.')
+                        studio.state['result'] = studio.store.edit(studio.state['result'], body.get('index'), body.get('chord', ''))
+                        studio._notify_analysis()
                 elif path == '/api/rhythm':
                     with studio.lock:
                         if studio.state['result'] is None:
                             raise ValueError('Analyse a recording first.')
                         studio.state['result'] = studio.store.edit_rhythm(studio.state['result'], body.get('correction'))
+                        studio._notify_analysis()
                 elif path == '/api/clear-cache':
                     studio.store.clear_cache()
                 else:

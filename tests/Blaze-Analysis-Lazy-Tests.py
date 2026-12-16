@@ -17,6 +17,30 @@ from music_studio.verified_session import VerifiedSession
 
 
 class LazyTests(unittest.TestCase):
+    def test_ensemble_overlap_matches_scalar_frame_weights(self):
+        from music_studio.engine import _BaselineBlocks
+        rng = np.random.default_rng(898)
+        for sizes in ((1,), (27,), (54,), (55,), (108,), (108, 55),
+                      (108, 108, 107), (108,) * 30 + (67,)):
+            blocks = _BaselineBlocks(73)
+            length = (len(sizes) - 1) * 54 + sizes[-1]
+            reference = np.zeros((length, 73), np.float32)
+            totals = [0.] * length
+            for window, size in enumerate(sizes):
+                start = window * 54
+                values = rng.random((size, 73), dtype=np.float32)
+                blocks.add(start, values, size)
+                for i, row in enumerate(values):
+                    weight = max(.05, min(i + 1, size - i, 27) / 27)
+                    reference[start + i] += row * weight
+                    totals[start + i] += weight
+            for row, total in zip(reference, totals):
+                row /= total
+            self.assertEqual(blocks.finish().tobytes(), reference.tobytes())
+        short = _BaselineBlocks(73)
+        short.add(0, None, 1)
+        np.testing.assert_array_equal(short.finish(), np.zeros((1, 73), np.float32))
+
     def test_tuning_peak_interpolation_matches_full_spectrum_reference(self):
         from music_studio import lv_frontend as lv
         rng=np.random.default_rng(186)

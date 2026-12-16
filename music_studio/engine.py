@@ -198,6 +198,45 @@ def bridge_uncertain_frames(frames, max_gap=.28):
     return frames
 
 
+class _BaselineBlocks:
+    """Accumulate half-overlapping windows without per-frame label records."""
+
+    stride = CHUNK // 2 // 2048
+
+    def __init__(self, classes):
+        self.classes = classes
+        self.blocks = []
+        self.length = 0
+
+    def add(self, start, probabilities, count):
+        # Inputs advance by one half-window. A short last window can still
+        # contribute to the previous window's second half.
+        index = np.arange(count)
+        weights = np.maximum(.05, np.minimum(np.minimum(index + 1, count - index), 27) / 27)
+        for offset in range(0, count, self.stride):
+            block = (start + offset) // self.stride
+            if block == len(self.blocks):
+                self.blocks.append((np.zeros((self.stride, self.classes), np.float32),
+                                    np.zeros(self.stride, np.float64)))
+            scores, total = self.blocks[block]
+            part = weights[offset:offset + self.stride]
+            if probabilities is not None:
+                # The scalar implementation multiplies in FP32 but adds
+                # the denominator in Python double precision.
+                scores[:len(part)] += probabilities[offset:offset + len(part)] * part.astype(np.float32)[:, None]
+                total[:len(part)] += part
+        self.length = max(self.length, start + count)
+
+    def finish(self):
+        result = np.empty((self.length, self.classes), np.float32)
+        for i, (scores, total) in enumerate(self.blocks):
+            out = result[i * self.stride:(i + 1) * self.stride]
+            divisor = np.maximum(total[:len(out)], 1e-8).astype(np.float32)
+            np.divide(scores[:len(out)], divisor[:, None], out=out)
+        self.blocks.clear()
+        return result
+
+
 def waveform_peaks(blocks):
     """Reduce complete envelope blocks in one NumPy pass instead of per block."""
     return np.max(np.abs(blocks), axis=1).tolist() if len(blocks) else []
@@ -326,6 +365,7 @@ class Analyzer:
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.process = process
         frames = []
+        baseline_blocks = _BaselineBlocks(self.bundle.metadata['classes']) if self.bundle.structured else None
         onsets = []
         waveform = []
         sample_count = 0
@@ -385,23 +425,25 @@ class Analyzer:
                 frame_count = len(probabilities) if probabilities is not None else math.ceil(len(pcm)/2048)
                 # The ensemble consumes the overlap-weighted probabilities
                 # directly. Only the standalone model needs per-frame labels.
-                silent_contexts = None if self.bundle.structured else context_silence_mask(pcm)
-                for index in range(frame_count):
-                    global_index = start_sample // 2048 + index
-                    start = global_index * 2048 / RATE
-                    if start >= sample_count / RATE:
-                        break
-                    end = min(sample_count / RATE, (global_index + 1) * 2048 / RATE)
-                    while len(frames) <= global_index:
-                        frames.append({'start': start, 'end': end, 'chord': 'X', 'model_score': 0., 'edited': False, '_prob': np.zeros(self.bundle.metadata['classes'],dtype=np.float32), '_weight': 0., '_silent': True})
-                    frame = frames[global_index]
-                    frame['end'] = end
-                    if silent_contexts is not None:
+                if baseline_blocks is not None:
+                    baseline_blocks.add(start_sample // 2048, probabilities, frame_count)
+                else:
+                    silent_contexts = context_silence_mask(pcm)
+                    for index in range(frame_count):
+                        global_index = start_sample // 2048 + index
+                        start = global_index * 2048 / RATE
+                        if start >= sample_count / RATE:
+                            break
+                        end = min(sample_count / RATE, (global_index + 1) * 2048 / RATE)
+                        while len(frames) <= global_index:
+                            frames.append({'start': start, 'end': end, 'chord': 'X', 'model_score': 0., 'edited': False, '_prob': np.zeros(self.bundle.metadata['classes'],dtype=np.float32), '_weight': 0., '_silent': True})
+                        frame = frames[global_index]
+                        frame['end'] = end
                         frame['_silent'] &= bool(silent_contexts[index])
-                    if probabilities is not None:
-                        weight = max(.05,min(index+1,frame_count-index,27)/27)
-                        frame['_prob'] += probabilities[index] * weight
-                        frame['_weight'] += weight
+                        if probabilities is not None:
+                            weight = max(.05,min(index+1,frame_count-index,27)/27)
+                            frame['_prob'] += probabilities[index] * weight
+                            frame['_weight'] += weight
                 progress(f'Finding chords locally · {sample_count / RATE:.1f} seconds analysed')
                 if len(data) < read_samples * 2:
                     break
@@ -418,12 +460,9 @@ class Analyzer:
                 process.kill()
                 process.wait()
             self.process = None
-        baseline_probabilities = [] if self.bundle.structured else None
+        baseline = baseline_blocks.finish() if baseline_blocks is not None else None
         for frame in frames:
             probability = frame.pop('_prob') / max(frame.pop('_weight'),1e-8)
-            if baseline_probabilities is not None:
-                baseline_probabilities.append(probability)
-                continue
             ranked = np.argsort(probability)[-2:]
             selected = int(ranked[-1]); score = float(probability[selected])
             label = self.bundle.metadata['labels'][selected]
@@ -432,8 +471,6 @@ class Analyzer:
             if frame.pop('_silent'):
                 label, score = 'N', 0.
             frame['chord'], frame['model_score'] = label, score
-        if baseline_probabilities is not None:
-            frames.clear()
         # Baseline inference is finished. Keep only its probabilities while the
         # rhythm/ensemble stages run, rather than retaining their model arenas.
         self.bundle.frontend.close()
@@ -500,8 +537,6 @@ class Analyzer:
                     # predict_features. Keep its compact predictions and the
                     # original mapped PCM, rather than rerunning any network.
                     del features
-                    baseline = np.asarray(baseline_probabilities)
-                    del baseline_probabilities
                     if chords_first:
                         stage_started = time.perf_counter()
                         frames = recognizer.decode(heads, baseline,
