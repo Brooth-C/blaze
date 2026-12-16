@@ -137,7 +137,13 @@ async function preview(){
  await page.locator('#practice-play').click();await page.waitForFunction(()=>!document.getElementById('media').paused);
  const pendingState=page.waitForRequest(request=>new URL(request.url()).searchParams.has('afterAnalysis'));
  await page.locator('#practice-analyze').click();
- await pendingState;fs.writeFileSync(path.join(data,'show-chords'),'ready');await preview();
+ await pendingState;
+ const heartbeat=page.waitForResponse(response=>new URL(response.url()).searchParams.has('knownAnalysis'));
+ fs.writeFileSync(path.join(data,'show-chords'),'ready');await preview();
+ const progress=await (await heartbeat).json();
+ assert.equal(progress.resultUnchanged,true);
+ assert.equal('result' in progress,false,'Progress repeated the full preview');
+ assert.equal(progress.analysisTask.phase,'rhythm');
  assert.equal(fs.readFileSync(path.join(data,'processor'),'utf8'),'coreml','The selected processor did not reach the analysis worker');
  assert.equal(await page.locator('#practice-current-chord strong').textContent(),'C');
  assert.equal(await page.evaluate(()=>window.BlazeMacPractice.snapshot().guideMode),'piano');

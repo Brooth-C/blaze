@@ -113,7 +113,7 @@ async function mode(page,name){
  }));
  assert(idleWrites.writes<=5,'Paused Practice keeps rewriting controls: '+idleWrites.writes+' mutations/second');
  assert(idleWrites.snapshotReads<=4,'Idle Practice keeps checking unchanged stem state: '+idleWrites.snapshotReads+' reads/second');
- const idlePolling=[];const recordIdle=request=>{if(['/api/state','/api/downloads'].some(path=>request.url().endsWith(path)))idlePolling.push(request.url());};
+ const idlePolling=[];const recordIdle=request=>idlePolling.push(new URL(request.url()).pathname);
  page.on('request',recordIdle);await page.waitForTimeout(4100);page.off('request',recordIdle);
  assert(idlePolling.filter(url=>url.endsWith('/api/state')).length<=3,'Idle analysis polling is excessive');
  assert(idlePolling.filter(url=>url.endsWith('/api/downloads')).length<=1,'Hidden idle downloads keep polling');
