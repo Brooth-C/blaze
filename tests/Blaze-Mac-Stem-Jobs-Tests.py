@@ -160,6 +160,22 @@ class StemJobTests(unittest.TestCase):
             native.assert_called_once_with(self.jobs.models, self.studio.ffmpeg, runtime_backend='cpu')
         self.assertEqual({row['id'] for row in state['stems']}, {'piano', 'accompaniment'})
 
+    def test_piano_request_dispatches_metal_without_starting_onnx(self):
+        self.jobs.separator_factory = None
+        self.jobs.models = self.root / 'model-dispatch'
+        self.jobs.models.mkdir()
+        (self.jobs.models / 'manifest.json').write_text('{}')
+        self.separator.stems = ('piano', 'accompaniment')
+        with patch('music_studio.piano_backend.selected_piano_backend', return_value='mlx'), \
+             patch('music_studio.mlx_piano.MlxPianoSeparator', return_value=self.separator) as metal, \
+             patch('music_studio.native_piano.NativePianoSeparator', side_effect=AssertionError('Unexpected ONNX')):
+            status, _, body = self.request('/api/stems-start', {'mode': 'piano'})
+            self.assertEqual(status, 200, body)
+            state = self.finish()
+            self.assertEqual(state['status'], 'done')
+            metal.assert_called_once_with(self.jobs.models, self.studio.ffmpeg)
+        self.assertEqual({row['id'] for row in state['stems']}, {'piano', 'accompaniment'})
+
     def test_nine_mode_exports_only_its_owned_instrument_tracks(self):
         self.separator.stems = ('vocals', 'drums', 'bass', 'piano', 'guitar', 'strings', 'brass', 'synths', 'other')
         status, _, body = self.request('/api/stems-start', {'mode': 'nine'})

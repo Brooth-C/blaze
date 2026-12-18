@@ -1,4 +1,5 @@
 """Native complex piano masks, full-band streaming and original-file ownership."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import hashlib
 import os
@@ -8,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import wave
 import weakref
@@ -48,6 +50,95 @@ def read_output(path):
 
 
 class NativePianoTests(unittest.TestCase):
+    def test_mlx_load_and_decode_overlap_on_distinct_threads(self):
+        from music_studio.mlx_piano import MlxPianoSeparator
+        owner = threading.get_ident()
+        overlap = threading.Barrier(2, timeout=3)
+        event = threading.Event()
+
+        def load(cancel):
+            self.assertIs(cancel, event)
+            self.assertEqual(threading.get_ident(), owner)
+            overlap.wait()
+
+        def decode(source, output, cancel):
+            self.assertNotEqual(threading.get_ident(), owner)
+            self.assertEqual((source, output), ('source', 'pcm'))
+            self.assertFalse(cancel.is_set())
+            overlap.wait()
+            return 193
+
+        engine = MlxPianoSeparator()
+        engine._load, engine._decode = load, decode
+        self.assertEqual(engine._load_and_decode('source', 'pcm', event), 193)
+
+    def test_mlx_decode_stops_on_load_failure_or_user_cancel(self):
+        from music_studio.mlx_piano import MlxPianoSeparator
+        for user_cancel in (True, False):
+            with self.subTest(user_cancel=user_cancel):
+                event = threading.Event()
+                stopped = threading.Event()
+                started = threading.Event()
+
+                def load(cancel):
+                    self.assertTrue(started.wait(3))
+                    if user_cancel:
+                        cancel.set()
+                    else:
+                        raise ValueError('invalid model')
+
+                def decode(source, output, cancel):
+                    started.set()
+                    deadline = time.monotonic() + 3
+                    while not cancel.is_set() and time.monotonic() < deadline:
+                        time.sleep(.005)
+                    if cancel.is_set():
+                        stopped.set()
+                        raise SeparationCancelled()
+                    self.fail('decode was not stopped')
+
+                engine = MlxPianoSeparator()
+                engine._load, engine._decode = load, decode
+                with self.assertRaises(SeparationCancelled if user_cancel else ValueError):
+                    engine._load_and_decode('source', 'pcm', event)
+                self.assertTrue(stopped.is_set())
+                self.assertEqual(event.is_set(), user_cancel)
+
+    def test_metal_frame_layout_keeps_model_input_and_reconstruction_exact(self):
+        from music_studio.mlx_piano import MlxPianoSeparator
+        from music_studio.instruments import FFT, HOP
+        from music_studio.roformer_transform import istft_bands_last
+
+        rng = np.random.default_rng(72)
+        audio = rng.standard_normal((2, 65 * HOP), dtype=np.float32)
+        original = NativePianoSeparator._features(None, audio)
+        packed = MlxPianoSeparator._features(None, audio)
+        flat = packed.transpose(0, 2, 1, 3).reshape(1, -1, 4100)
+        self.assertTrue(flat.flags.c_contiguous and np.shares_memory(flat, packed))
+        self.assertEqual(flat.tobytes(), original.transpose(0, 2, 1, 3).tobytes())
+        mask = rng.standard_normal(flat.shape, dtype=np.float32).reshape(
+            -1, 2050, 2).swapaxes(0, 1)
+        mask.setflags(write=False)
+        expected = apply_complex_mask(original[0], mask)
+        actual = apply_complex_mask(packed[0], mask)
+        self.assertEqual(actual.tobytes(), expected.tobytes())
+        args = (2, FFT, HOP, audio.shape[1])
+        self.assertEqual(istft_bands_last(actual, *args).tobytes(),
+                         istft_bands_last(expected, *args).tobytes())
+
+    def test_stereo_worker_preserves_channel_order_and_partial_fft_tile(self):
+        from music_studio.instruments import FFT, HOP
+        from music_studio.roformer_transform import istft_bands_last
+
+        rng = np.random.default_rng(300)
+        spectrum = rng.standard_normal((259, 2050, 2), dtype=np.float32).swapaxes(0, 1)
+        spectrum.setflags(write=False)
+        args = (spectrum, 2, FFT, HOP, 258 * HOP)
+        expected = istft_bands_last(*args)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            actual = istft_bands_last(*args, worker)
+        self.assertEqual(actual.tobytes(), expected.tobytes())
+
     def test_reconstruction_releases_input_and_model_mask_before_inverse_fft(self):
         refs={}
         def transform(*args):
@@ -185,6 +276,63 @@ class NativePianoTests(unittest.TestCase):
                 self.assertTrue(all(0 <= p <= 1 for p in progress))
                 self.assertTrue(all(a <= b for a, b in zip(progress, progress[1:])))
                 self.assertEqual(progress[-1], 1)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
+    def test_mlx_pipeline_preserves_both_wavs_across_silent_and_active_windows(self):
+        from music_studio.mlx_piano import MlxPianoSeparator
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / 'padded.wav'
+            # The only sound is one sample in the right channel near the end.
+            # The first two overlapping contexts are exactly silent.
+            samples = np.zeros((SEGMENT + 137, 2), dtype='<i2')
+            samples[-10, 1] = 1
+            with wave.open(str(source), 'wb') as stream:
+                stream.setparams((2, 2, 44100, 0, 'NONE', 'not compressed'))
+                stream.writeframes(samples.tobytes())
+
+            baseline = Controlled().separate(source, root / 'serial')
+            engine = MlxPianoSeparator()
+            progress = []
+            reference = Controlled()
+            def predict(features, event, *, check):
+                check()
+                return reference._masked_spectrum(features, event)
+
+            with patch.object(engine, '_load'), patch.object(engine, '_masked_spectrum', wraps=predict) as infer:
+                outputs = engine.separate(source, root / 'parallel', lambda f, _: progress.append(f))
+            self.assertEqual(engine.silent_chunks, 2)
+            self.assertEqual(infer.call_count, 2)
+            self.assertEqual(progress, sorted(progress))
+            self.assertEqual(progress[-1], 1)
+            for stem in ('piano', 'accompaniment'):
+                self.assertEqual(outputs[stem].read_bytes(), baseline[stem].read_bytes())
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
+    def test_mlx_writer_cancellation_removes_both_partial_tracks(self):
+        from music_studio.mlx_piano import MlxPianoSeparator
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / 'cancel.wav'
+            write_source(source, 4410)
+            before = source.read_bytes()
+            cancel = threading.Event()
+            engine = MlxPianoSeparator()
+
+            def cancel_during_write(audio, masked, event, fft):
+                event.set()
+                return np.zeros((2, *audio.shape), dtype=np.float32)
+
+            with patch.object(engine, '_load'), patch.object(engine, '_masked_spectrum'), \
+                 patch.object(engine, '_reconstruct', side_effect=cancel_during_write) as reconstruct:
+                with self.assertRaises(SeparationCancelled):
+                    engine.separate(source, root / 'out', cancel_event=cancel)
+            reconstruct.assert_called_once()
+            self.assertTrue(cancel.is_set())
+            self.assertEqual(list((root / 'out').iterdir()), [])
+            self.assertEqual(source.read_bytes(), before)
 
     def test_missing_model_never_silently_uses_spleeter(self):
         with tempfile.TemporaryDirectory() as d:

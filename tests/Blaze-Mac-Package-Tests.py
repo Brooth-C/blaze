@@ -30,6 +30,26 @@ def fixture(path):
             output.writeframesraw(struct.pack('<h', int(value * 5000)))
 
 
+def packaged_metal_timing(log):
+    """Require real inference on the non-silent Practice fixture in this launch."""
+    prefix = 'BLAZE_SEPARATION_TIMING '
+    rows = [line[len(prefix):] for line in log.splitlines() if line.startswith(prefix)]
+    assert len(rows) == 1, f'Expected one packaged piano separation, found {len(rows)}.'
+    timing = json.loads(rows[0])
+    assert isinstance(timing, dict) and timing.get('backend') == 'mlx-metal', timing
+    assert timing.get('completed') is True and timing.get('metal_mask') is True, timing
+    assert timing.get('band_groups') == 10, timing
+    if timing.get('fused_residual_norm') is not True:
+        assert timing.get('fused_residual_norm') is False and timing.get('residual_norm_fallback'), timing
+    chunks, silent = timing.get('completed_chunks'), timing.get('silent_chunks')
+    assert type(chunks) is int and type(silent) is int and 0 <= silent < chunks, timing
+    seconds = timing.get('inference_seconds')
+    assert type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0, timing
+    peak = timing.get('process_lifetime_peak_allocated_bytes')
+    assert type(peak) is int and peak > 0, timing
+    return timing
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--app', type=Path, required=True)
@@ -105,13 +125,13 @@ def main():
         raise
     receipt = json.loads(receipt_path.read_text())
     print(json.dumps(receipt, indent=2), flush=True)
+    log_path = work / 'ui-smoke-data/desktop.log'
+    log = log_path.read_text(encoding='utf-8') if log_path.is_file() else ''
     if process.returncode != 0:
-        log = work / 'ui-smoke-data/desktop.log'
-        if log.is_file(): print(log.read_text(encoding='utf-8')[-6000:], flush=True)
+        print(log[-6000:], flush=True)
     assert process.returncode == 0, receipt
     assert receipt['ok'], receipt
     if args.arch == 'arm64':
-        log = (work / 'ui-smoke-data/desktop.log').read_text(encoding='utf-8')
         assert 'BLAZE_CHORD_DECODER rust' in log.splitlines(), 'Practice did not run the packaged Rust decoder.'
         print('Packaged Practice used the signed arm64 Rust chord decoder.', flush=True)
     assert receipt['updates']['installed'] and receipt['updates']['signed_updates'], receipt
@@ -139,6 +159,7 @@ def main():
     if expected_backend == 'mlx':
         from music_studio.mlx_piano_assets import WEIGHTS
         assert receipt['piano']['mlx_weights_sha256'] == WEIGHTS['sha256'], receipt
+        receipt['piano']['execution'] = packaged_metal_timing(log)
     assert receipt['piano']['checkpoint_sha256'] == CHECKPOINT_SHA, receipt
     print(json.dumps({'architecture': args.arch, 'checks': 'native launch, ensemble, edits/exports, 6 audio formats, 4K decode, download, Cocoa playback/seek/layout', 'ui': receipt}, indent=2))
     # Let the remote desktop screenshot finish writing before artifact upload.

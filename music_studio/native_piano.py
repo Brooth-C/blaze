@@ -15,18 +15,27 @@ from .stems import check_cancel
 
 def apply_complex_mask(spectrum, mask):
     """Preserve complex-mask arithmetic with one reusable product workspace."""
-    a, b = spectrum[..., 0], spectrum[..., 1]
-    c, d = mask[..., 0], mask[..., 1]
+    frames_first = spectrum.strides[0] < spectrum.strides[1]
+    if frames_first:
+        spectrum, mask = spectrum.swapaxes(0, 1), mask.swapaxes(0, 1)
     dtype = np.result_type(spectrum.dtype, mask.dtype)
     result = np.empty(spectrum.shape, dtype=dtype)
-    scratch = np.empty(spectrum.shape[:-1], dtype=dtype)
-    np.multiply(a, c, out=result[..., 0])
-    np.multiply(b, d, out=scratch)
-    np.subtract(result[..., 0], scratch, out=result[..., 0])
-    np.multiply(a, d, out=result[..., 1])
-    np.multiply(b, c, out=scratch)
-    np.add(result[..., 1], scratch, out=result[..., 1])
-    return result
+    # Keep all six passes on a small working set, including the last partial tile.
+    rows = 32
+    scratch = np.empty((min(rows, len(spectrum)), spectrum.shape[1]), dtype=dtype)
+    for start in range(0, len(spectrum), rows):
+        tile = slice(start, start + rows)
+        a, b = spectrum[tile, :, 0], spectrum[tile, :, 1]
+        c, d = mask[tile, :, 0], mask[tile, :, 1]
+        real, imag = result[tile, :, 0], result[tile, :, 1]
+        work = scratch[:len(a)]
+        np.multiply(a, c, out=real)
+        np.multiply(b, d, out=work)
+        np.subtract(real, work, out=real)
+        np.multiply(a, d, out=imag)
+        np.multiply(b, c, out=work)
+        np.add(imag, work, out=imag)
+    return result.swapaxes(0, 1) if frames_first else result
 
 
 def piano_and_backing(audio, piano):
@@ -72,17 +81,23 @@ class NativePianoSeparator(InstrumentSeparator):
         self.block_progress(1)
         return mask
 
+    def _features(self, audio):
+        return stft_bands_last(audio, FFT, HOP)
+
     def _chunk(self, audio, event):
-        features = stft_bands_last(audio, FFT, HOP)
+        masked = self._masked_spectrum(self._features(audio), event)
+        return self._reconstruct(audio, masked, event)
+
+    def _masked_spectrum(self, features, event):
         mask = self._mask(features, event)
         check_cancel(event)
         if mask.shape != (1, 1, 2050, 1723, 2) or not np.isfinite(mask).all():
             raise ValueError('The piano model returned an invalid complex mask.')
         masked = apply_complex_mask(features[0], mask[0, 0])
-        # Reconstruction only needs the owned masked spectrum. Release both
-        # input spectra before allocating inverse-FFT/work/output buffers;
-        # the borrowed MLX mask otherwise keeps its GPU allocation alive too.
-        del features, mask
         masked[:2] = 0
-        piano = istft_bands_last(masked, 2, FFT, HOP, SEGMENT)
+        return masked
+
+    def _reconstruct(self, audio, masked, event, executor=None):
+        check_cancel(event)
+        piano = istft_bands_last(masked, 2, FFT, HOP, SEGMENT, executor)
         return piano_and_backing(audio, piano)

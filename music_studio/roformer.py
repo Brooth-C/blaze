@@ -3,6 +3,7 @@
 The spectral transform is adapted from Santiago Quiroz Upegui's MIT port;
 see tools/roformer/LICENSE-Port.txt. No Torch or online inference at runtime.
 """
+from contextlib import nullcontext
 from pathlib import Path
 import json
 import os
@@ -136,6 +137,13 @@ class RoformerSeparator(Separator):
         masked[:, :2] = 0  # Original inference removes the stereo DC bins.
         return np.stack([istft_bands_last(value, 2, FFT, HOP, SEGMENT) for value in masked]).astype(np.float32)
 
+    def _chunk_runner(self, read_audio, offsets, event, emit):
+        return nullcontext(lambda offset: emit(offset, self._chunk(read_audio(offset), event)))
+
+    def _load_and_decode(self, source, decoded, event):
+        self._load(event)
+        return self._decode(source, decoded, event)
+
     def separate(self, source, output_dir, progress=None, cancel_event=None):
         segment, outputs = self.segment_samples, self.outputs
         event = cancel_event or threading.Event()
@@ -152,10 +160,9 @@ class RoformerSeparator(Separator):
         streams = []
         try:
             progress(0, 'Opening the high-quality stem model…')
-            self._load(event)
             with tempfile.TemporaryDirectory(prefix='blaze-roformer-') as temporary:
                 decoded = Path(temporary) / 'audio.f32'
-                count = self._decode(source, decoded, event)
+                count = self._load_and_decode(source, decoded, event)
                 if shutil.disk_usage(output).free < count * 8 * len(outputs) + DISK_RESERVE:
                     raise ValueError('There is not enough free space to save the separated tracks.')
                 pcm = np.memmap(decoded, mode='r', dtype='<f4', shape=(count, 2))
@@ -175,8 +182,9 @@ class RoformerSeparator(Separator):
                     written_frames = 0
                     # Chunks starting after the retained audio cannot contribute
                     # to any output sample; avoid a full model pass over padding.
-                    for offset in range(0, min(total, border + count), stride):
-                        check_cancel(event)
+                    offsets = range(0, min(total, border + count), stride)
+
+                    def read_audio(offset):
                         length = min(segment, total - offset)
                         audio = source_chunk(pcm, offset, length, border, count)
                         if not np.isfinite(audio).all():
@@ -184,10 +192,12 @@ class RoformerSeparator(Separator):
                         if length < segment:
                             audio = np.pad(audio, ((0, 0), (0, segment - length)),
                                            mode='reflect' if length > stride else 'constant')
-                        self.block_progress = lambda fraction: progress(
-                            .03 + .95 * min(1, (offset + min(stride, total - offset) * fraction) / total),
-                            self.processing_message)
-                        estimates = self._chunk(audio, event)
+                        return audio
+
+                    def write_chunk(offset, estimates):
+                        nonlocal written_frames
+                        check_cancel(event)
+                        length = min(segment, total - offset)
                         if estimates.shape != (len(outputs), 2, segment) or not np.isfinite(estimates).all():
                             raise ValueError('The model returned invalid audio samples.')
                         current_weight = weight.copy()
@@ -223,12 +233,21 @@ class RoformerSeparator(Separator):
                         accumulated[:, :, -stride:] = 0
                         denominator[:-stride] = denominator[stride:]
                         denominator[-stride:] = 0
-                        progress(.03 + .95 * min(1, (offset + written) / total),
-                                 self.processing_message)
+
+                    # A runner may overlap reconstruction with the next inference.
+                    # It drains the ordered writer before we inspect the frame count.
+                    with self._chunk_runner(read_audio, offsets, event, write_chunk) as run_chunk:
+                        for offset in offsets:
+                            check_cancel(event)
+                            self.block_progress = lambda fraction: progress(
+                                .03 + .95 * min(1, (offset + min(stride, total - offset) * fraction) / total),
+                                self.processing_message)
+                            run_chunk(offset)
+                            self.block_progress(1)
                     if written_frames != count:
                         raise ValueError('The separated recording has an incomplete duration.')
                 finally:
-                    del pcm
+                    pcm = None
             check_cancel(event)
             for stream in streams: stream.close()
             streams.clear()

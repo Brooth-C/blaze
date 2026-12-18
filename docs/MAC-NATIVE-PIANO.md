@@ -35,11 +35,67 @@ The MLX/Metal execution path is the default for piano isolation on Apple
 Silicon. It uses the same full FP32 Mega53 piano head and shared trunk. Its
 strict safetensors export contains **154,847,584 bytes** and is pinned to SHA256
 `ab79a7c00899949975e7090abb16b6702c32f0bcc22df6fd459004e125bf4160`.
-It requires fused Metal attention and fails explicitly if a Metal device or
-fused kernel is unavailable; it never silently falls back to CPU. Attention is
-submitted asynchronously before feed-forward work; the transformer output still
-finishes before its cancellation checkpoint. Q and K share their rotary
-calculation. The existing 256 MiB free-buffer cache is reused across layers and
+Fused Metal attention is required. Four optional Metal kernels reduce the
+number of passes over GPU memory. They normalize the attention input and
+final output, rotate queries and keys, combine the residual addition with
+feed-forward normalization, and apply the stereo mask while checking its
+coefficients and clearing DC. At model load, Blaze checks each kernel
+independently against the original GPU operations byte for byte on small
+probes. The residual check covers both the skip connection and the normalized
+output. A compilation error or mismatch keeps the original MLX GPU operations
+for that step.
+
+MLX 0.32.3 uses a gather for single-integer indexing. The attention inputs
+now use slice views. On an 8 GB Mac, four batches per axis across twelve
+blocks previously required 288 separate gathers per 20-second window.
+The 62-band pass reads values directly from the projection. For the
+1,723-frame pass the rotation kernel also packs the unmodified values
+into a third contiguous plane. Blaze checks that plane separately at load.
+If the check fails, MLX packs the values separately and the verified
+query and key rotation stays available.
+
+These changes eliminate around 13.1 GB of logical copy output per window
+after accounting for the third plane. This counts 12 blocks × 5 fewer
+copied planes × 62 bands × 1,723 frames × 512 FP32 features. Physical
+memory traffic, peak allocation and elapsed time require device measurements.
+
+The Metal path packs the 62 frequency bands into ten groups of up to eight
+adjacent bands of the same width. Each band retains its own weights, bias,
+normalization and mask gate. The largest group produces a 26.9 MiB FP32
+hidden tensor at 1,723 frames. The two widest bands run individually.
+The MLX graph uses ten input matrix multiplications and twenty mask-head
+multiplications per window, down from 62 and 124 respectively. MLX
+`addmm` folds the bias into these projections and into the eight attention
+gates. This removes 126 separate bias additions per 20-second window on an
+8 GB Mac. The mask head evaluates its sigmoid and multiplication together
+in frame order so the bands can be flattened without a separate reorder.
+The CPU reference keeps the original arithmetic for comparison.
+
+Blaze queues at most one attention batch ahead of the current feed-forward
+calculation. The first batch of each time or frequency pass goes onto the same
+Metal stream before the host waits for the preceding pass. The host can queue
+the final normalization and mask head while the GPU finishes the last pass.
+The 8 GB limit stays at 32,768 tokens. Blaze balances the independent
+sequences over four batches per axis. The time pass uses 16, 16, 16 and 14
+sequences of 1,723 frames. The frequency pass uses 448, 448, 448 and 379
+sequences of 62 bands. Each full frequency batch fills 64-row matrix tiles.
+The largest single FP32 query/key/value projection drops from 191.82 MiB
+to 162.75 MiB. Use the device benchmark for overall memory and timing.
+MLX checks the entire complex mask for finite values, applies it to the original
+FP32 spectrum and clears both DC bins on that stream. The raw mask remains
+available to model comparison tools.
+
+The CPU decodes the source during model loading. During inference one worker
+prepares the next spectrum and a second worker reconstructs and writes the
+previous window. This keeps the original double-precision FFT and overlap
+arithmetic. Only one window can be waiting for output. Blaze drains both workers
+before releasing the source or publishing either WAV.
+
+A whole padded window of bitwise zero samples can bypass inference because
+applying any finite mask to a zero spectrum yields silence. Any nonzero sample
+in either channel keeps the full inference path. There is no amplitude cutoff.
+
+The existing 256 MiB free-buffer cache is reused across layers and
 the feed-forward subgraph is compiled with each layer's FP32 parameters supplied
 as inputs, allowing MLX to fuse its elementwise work without capturing a layer's
 weights. Its original norm clamp and exact-erf GELU are retained. The cache is
@@ -49,8 +105,16 @@ limit, not a cap on live tensor allocations or process memory. Set
 backend instead. This changes execution hardware, not the model's
 piano-versus-pad behavior or separation quality. The packaged macOS 26 smoke
 test uses bundled MLX when the runner exposes Metal, and the explicit ONNX CPU
-override otherwise. The separate Metal profile also requires an exposed GPU. An M3/8 GB user-device
-check is still needed for local speed, memory pressure, and playback/chord
+override otherwise. For a Metal run, the package test checks the current launch's
+`BLAZE_SEPARATION_TIMING` log entry. It requires a completed non-silent
+inference, positive inference time and MLX memory use, and `metal_mask` enabled.
+The package test requires `band_groups` to equal 10 and either an active
+`fused_residual_norm` or an explicit `residual_norm_fallback` reason. The same
+entry records `fused_attention_norm`, `fused_rotation`, `packed_time_values`,
+and `fused_mask`.
+These checks establish execution. Use Instruments Metal System Trace to measure
+GPU occupancy and idle intervals. The separate Metal profile also requires an
+exposed GPU. An M3/8 GB user-device check is still needed for local speed, memory pressure, and playback/chord
 analysis concurrency. Other Mac ONNX model sessions use the GPU-capable Core ML
 provider by default, as described below.
 
@@ -184,6 +248,27 @@ Core ML reports also include per-graph session creation records. Initial Core
 ML compilation uses a new private cache; the next run reuses it. RSS is
 process-lifetime high-water, not an isolated peak for each run. Compare
 whole-app memory pressure and playback/chord-analysis behavior on the M3.
+
+For a model-only comparison against Blaze 0.19.10, use a checkout that
+includes its release commit and run the following on macOS 26 with Metal.
+
+```sh
+python tools/benchmark_macos_piano.py --assets <stem_models>/mlx-piano \
+  --batch-tokens 32768 --output build/piano-comparison/benchmark.json
+```
+
+Both versions use the 8 GB batch limit in this comparison. The top-level
+`speedup` compares median warm model inference times through the raw mask.
+After those trials, `metal_operations` compares the original and fused versions
+of attention normalization, residual addition with normalization on both
+axes, and stereo mask application separately. The `time_attention` and
+`frequency_attention` measurements compare the previous gather path with
+the current layout on the same projected inputs. Each includes rotation,
+preparing the values and full fused attention. Each measurement identifies
+the full batch tested and the batch sizes used across a window.
+Each comparison checks byte equality before timing six samples per version
+in alternating order. Skipped operations include the reason. Use the
+file-to-WAV report above for timings that include loading, decoding and export.
 
 The MLX report also includes the fused-backend allocation high-water mark,
 spectral parity against the original CPU output and the exact weight hash.

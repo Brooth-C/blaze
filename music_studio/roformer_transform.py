@@ -84,7 +84,7 @@ def istft(spec: np.ndarray, n_fft: int, hop_length: int, length: int) -> np.ndar
     return out
 
 
-def stft_bands_last(audio: np.ndarray, n_fft: int, hop_length: int) -> np.ndarray:
+def stft_bands_last(audio: np.ndarray, n_fft: int, hop_length: int, *, frame_major=False) -> np.ndarray:
     """[C, N] -> [1, (F*C), T, 2] float32 -- the graph's `spec` input layout.
 
     Mirrors the reference's `rearrange(spec, 'b s f t c -> b (f s) t c')`:
@@ -99,7 +99,12 @@ def stft_bands_last(audio: np.ndarray, n_fft: int, hop_length: int) -> np.ndarra
     # float32 buffer, preserving the graph's interleaved component layout.
     channels, frames, _ = windows.shape
     frequencies = n_fft // 2 + 1
-    packed = np.empty((1, frequencies * channels, frames, 2), dtype=np.float32)
+    # MLX consumes and emits one contiguous row per frame. Keep the same
+    # logical axes for all callers, including the frequency-major ONNX path.
+    if frame_major:
+        packed = np.empty((1, frames, frequencies * channels, 2), dtype=np.float32).swapaxes(1, 2)
+    else:
+        packed = np.empty((1, frequencies * channels, frames, 2), dtype=np.float32)
     view = packed.view(np.complex64).reshape(frequencies, channels, frames)
     # Bound windowed audio and complex128 FFT temporaries independently of
     # chunk duration. Each frame keeps the original FFT and rounding path.
@@ -110,7 +115,7 @@ def stft_bands_last(audio: np.ndarray, n_fft: int, hop_length: int) -> np.ndarra
 
 
 def istft_bands_last(
-    spec: np.ndarray, channels: int, n_fft: int, hop_length: int, length: int
+    spec: np.ndarray, channels: int, n_fft: int, hop_length: int, length: int, executor=None
 ) -> np.ndarray:
     """[(F*C), T, 2] float -> [C, length] real. Inverse of `stft_bands_last`."""
     n_freqs = spec.shape[0] // channels
@@ -122,6 +127,12 @@ def istft_bands_last(
         complex_spec = per_channel.view(np.complex64)[..., 0]
     else:
         complex_spec = per_channel[..., 0] + 1j * per_channel[..., 1]
+    if executor is not None and channels == 2:
+        # Share the immutable window normalization from the first stereo pair.
+        overlap_envelope(n_fft, hop_length, complex_spec.shape[-1])
+        right = executor.submit(istft, complex_spec[1], n_fft, hop_length, length)
+        left = istft(complex_spec[0], n_fft, hop_length, length)
+        return np.stack((left, right.result()))
     return np.stack(
         [istft(complex_spec[c], n_fft, hop_length, length) for c in range(channels)]
     )
