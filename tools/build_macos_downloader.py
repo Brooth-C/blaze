@@ -1,7 +1,7 @@
 """Freeze the plain PyPI downloader and EJS solver without GPL optional extras.
 
-Install yt-dlp==2026.10.26 and yt-dlp-ejs==0.8.0, without the [default]
-extra. The EJS version is pinned by that yt-dlp release's pyproject.toml.
+Install the exact VERSIONS below without the [default] extra.
+The EJS version is pinned by that yt-dlp release's pyproject.toml.
 Native arch builds use Python's standard networking implementation, the
 separately supplied Node interpreter and the standalone LGPL media tools.
 """
@@ -18,7 +18,7 @@ import sys
 import tempfile
 
 
-VERSIONS = {"yt-dlp": "2026.10.26", "yt-dlp-ejs": "0.8.0"}
+VERSIONS = {"yt-dlp": "2026.12.12", "yt-dlp-ejs": "0.9.0"}
 EXCLUDES = (
     "mutagen", "curl_cffi", "certifi", "requests", "urllib3", "websockets",
     "brotli", "brotlicffi", "Cryptodome", "Crypto", "secretstorage", "jeepney",
@@ -139,6 +139,12 @@ if __name__ == '__main__':
     for name in modules:
         if name.split(".", 1)[0] in EXCLUDES:
             raise ValueError("Excluded optional dependency entered the downloader: " + name)
+    # A flat YouTube search can succeed even when playback's JS solver is missing.
+    for filename in ("core.min.js", "lib.min.js"):
+        member = f"yt_dlp_ejs/yt/solver/{filename}"
+        source = distributions["yt-dlp-ejs"].locate_file(member)
+        if member not in archive.toc or archive.extract(member) != source.read_bytes():
+            raise ValueError("Missing or changed embedded EJS solver: " + member)
     notice_files = {}
     for name, distribution in distributions.items():
         safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
@@ -149,12 +155,13 @@ if __name__ == '__main__':
         "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "bytes": binary.stat().st_size,
         "excluded_optional_modules": list(EXCLUDES), "licenses": notice_files,
         "sources": {"yt-dlp": "https://github.com/yt-dlp/yt-dlp/tree/" + VERSIONS["yt-dlp"],
-                    "yt-dlp-ejs": "https://pypi.org/project/yt-dlp-ejs/0.8.0/"},
+                    "yt-dlp-ejs": f"https://pypi.org/project/yt-dlp-ejs/{VERSIONS['yt-dlp-ejs']}/"},
     }
     (args.notices / "Blaze-downloader-manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     (args.notices / "Blaze-downloader-build.txt").write_text(
-        "Built from plain yt-dlp 2026.10.26 and yt-dlp-ejs 0.8.0 PyPI packages, without [default] extras.\n"
+        f"Built from plain yt-dlp {VERSIONS['yt-dlp']} and yt-dlp-ejs {VERSIONS['yt-dlp-ejs']} "
+        "PyPI packages, without [default] extras.\n"
         "yt-dlp is Unlicense. EJS wheels also retain MIT Astring and ISC Meriyah notices.\n"
         "The downloader uses Python standard-library networking and separately supplied Node and FFmpeg.\n"
         "HTTPS uses this Mac's public system root certificates; a caller-supplied SSL_CERT_FILE is honored.\n"

@@ -170,11 +170,78 @@ class Cancelled(Exception):
     pass
 
 
+class ProviderError(Exception):
+    """Only fixed, public messages may cross the local HTTP boundary."""
+
+
+class SearchUnavailable(ProviderError):
+    """A failed catalogue endpoint where the other YouTube catalogue may work."""
+
+
+def _provider_error(diagnostic):
+    # Never return the downloader's stderr. It can contain signed URLs, local
+    # paths, and the user's search terms.
+    text = diagnostic.decode('utf-8', 'replace').casefold()
+    if 'certificate_verify_failed' in text or 'certificate verify failed' in text:
+        return ProviderError('Could not verify the YouTube certificate. Check your date and network settings.')
+    if 'proxyerror' in text or 'tunnel connection failed' in text:
+        return ProviderError('The network proxy could not reach YouTube. Check your proxy settings.')
+    if 'http error 429' in text or 'rate-limit' in text:
+        return ProviderError('YouTube is limiting requests. Wait a few minutes and try again.')
+    if 'sign in' in text or 'login required' in text or 'private video' in text:
+        return ProviderError('YouTube requires sign-in for this request. Blaze uses public access only.')
+    if 'requested format is not available' in text or 'no video formats' in text:
+        return ProviderError('YouTube did not offer a playable format. Try another recording.')
+    if 'video unavailable' in text or 'not available in your country' in text:
+        return ProviderError('This recording is unavailable on YouTube.')
+    if 'http error 403' in text:
+        return ProviderError('YouTube declined the request. Try another recording or retry later.')
+    if 'timed out' in text or 'timeout' in text:
+        return SearchUnavailable('YouTube took too long to respond. Try again.')
+    return SearchUnavailable('Could not reach YouTube. Check your connection and try again.')
+
+
+def _youtube_link(query):
+    """Recognize single recordings only. Never forward raw links or tracking parameters."""
+    url = _https(query, _SOURCE_HOSTS | {'m.youtube.com'})
+    if not url:
+        return None
+    parsed = urlsplit(url)
+    if parsed.hostname == 'youtu.be':
+        identity = parsed.path.strip('/')
+    elif parsed.path == '/watch':
+        ids = parse_qs(parsed.query).get('v', [])
+        identity = ids[0] if len(ids) == 1 else ''
+    elif parsed.path.startswith(('/shorts/', '/live/', '/embed/')):
+        identity = parsed.path.split('/', 2)[2].rstrip('/')
+    else:
+        return None
+    if not _VIDEO.fullmatch(identity):
+        raise ValueError('Enter a YouTube link for one recording.')
+    return identity
+
+
+def _workspace_size(directory):
+    # yt-dlp and FFmpeg rename fragments and remove merge inputs while we poll.
+    total = 0
+    for path in directory.iterdir():
+        try:
+            total += path.stat().st_size
+        except FileNotFoundError:
+            continue
+    return total
+
+
 class ImageRedirects(HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, newurl):
         if not _https(newurl, _IMAGES):
             raise ValueError('Image redirect unavailable.')
         return super().redirect_request(request, fp, code, message, headers, newurl)
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
 
 
 def canonical_item(value, playable=False):
@@ -209,8 +276,8 @@ class Discovery:
         self.pictures, self.issued = OrderedDict(), OrderedDict()
         self.image_fallbacks = {}
         self.image_requests = {}
-        self.image_context = None
-        self.image_context_lock = threading.Lock()
+        self.https_context = None
+        self.https_context_lock = threading.Lock()
         self.tls_lock = threading.Lock()
         self.tls_folder = None
         self.tls_file = None
@@ -280,6 +347,9 @@ class Discovery:
         except Cancelled:
             with self.lock:
                 job.update(status='cancelled', error='Request cancelled.')
+        except ProviderError as error:
+            with self.lock:
+                job.update(status='failed', error=str(error))
         except Exception:
             with self.lock:
                 job.update(status='failed', error=('Playback could not be prepared. Try another recording or check your connection.'
@@ -340,9 +410,10 @@ class Discovery:
 
     def _command(self, job, arguments, seconds=20, workspace=None, output_limit=1024 * 1024):
         """Never shell out, expose provider errors, or accumulate unlimited output."""
+        retries = '1' if self.verify_playback and workspace else '0'
         command = [str(self._executable()), '--ignore-config', '--no-cache-dir', '--quiet', '--no-warnings',
-                   '--no-progress', '--no-call-home', '--socket-timeout', '8', '--retries', '0',
-                   '--extractor-retries', '0', '--no-playlist']
+                   '--no-progress', '--no-call-home', '--socket-timeout', '8', '--retries', retries,
+                   '--extractor-retries', retries, '--no-playlist']
         node = self.tools / ('node.exe' if sys.platform == 'win32' else 'node')
         if node.is_file():
             command += ['--js-runtimes', 'node:' + str(node)]
@@ -354,25 +425,30 @@ class Discovery:
         if environment is not None:
             kwargs['env'] = environment
         self._check(job)
-        with tempfile.TemporaryFile(dir=self.directory) as output:
+        with tempfile.TemporaryFile(dir=self.directory) as output, tempfile.TemporaryFile(dir=self.directory) as errors:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
-                                       stderr=subprocess.DEVNULL, **kwargs)
+                                       stderr=errors if self.verify_playback else subprocess.DEVNULL, **kwargs)
             with self.lock:
                 job['process'] = process
             deadline = min(time.monotonic() + seconds, job['deadline'])
             try:
                 while process.poll() is None:
                     self._check(job)
-                    if time.monotonic() >= deadline or output.tell() > output_limit:
-                        raise ValueError('Request took too long or returned too much data.')
+                    if time.monotonic() >= deadline:
+                        raise SearchUnavailable('YouTube took too long to respond. Try again.')
+                    if output.tell() > output_limit or errors.tell() > 65536:
+                        raise ValueError('Request returned too much data.')
                     if workspace:
-                        total = sum(p.stat().st_size for p in workspace.iterdir() if p.is_file())
+                        total = _workspace_size(workspace)
                         with self.lock:
                             job['progress'] = f'Preparing playback on this device… {total // (1024 * 1024)} MB'
                         if total > MAX_MEDIA:
-                            raise ValueError('Recording exceeds playback cache limit.')
+                            raise ProviderError('This recording exceeds the playback cache limit. Try a shorter one.')
                     job['cancel'].wait(.05)
                 self._check(job)
+                if process.returncode and self.verify_playback:
+                    errors.seek(0)
+                    raise _provider_error(errors.read(65536))
                 if process.returncode or output.tell() > output_limit:
                     raise ValueError('Provider unavailable.')
                 output.seek(0)
@@ -388,6 +464,8 @@ class Discovery:
         raw = self._command(job, ['--flat-playlist', '--skip-download', '--dump-single-json',
                                   '--playlist-items', f'1:{limit}', '--yes-playlist', '--', target])
         info = json.loads(raw)
+        if not isinstance(info, dict):
+            raise SearchUnavailable('YouTube returned an incomplete response. Try again.')
         entries = info.get('entries') or [] if info.get('_type') in ('playlist', 'multi_video') else [info]
         found = OrderedDict()
         for row in itertools.islice(entries, limit):
@@ -397,6 +475,52 @@ class Discovery:
                 key = (item['kind'] if item['kind'] not in ('song', 'video') else 'video', item['id'])
                 found.setdefault(key, item)
         return list(found.values())
+
+    def _search(self, job, query, scope, limit):
+        def music(section):
+            return 'https://music.youtube.com/search?' + urlencode({'q': query}) + '#' + section
+
+        if scope in ('artists', 'playlists'):
+            params = {'search_query': query, 'sp': 'EgIQAg==' if scope == 'artists' else 'EgIQAw=='}
+            return self._query(job, 'https://www.youtube.com/results?' + urlencode(params), scope, limit)
+        standard = f'ytsearch{limit}:{query}'
+        target = music('songs') if scope == 'songs' else standard
+        if not self.verify_playback:
+            return self._query(job, target, scope, limit)
+        try:
+            items = self._query(job, target, scope, limit)
+            if items or scope != 'songs':
+                return items
+        except (SearchUnavailable, json.JSONDecodeError):
+            # Keep the overall deadline and never retry an explicit denial.
+            if time.monotonic() >= job['deadline']:
+                raise
+        self._check(job)
+        alternate = standard if scope == 'songs' else music('videos')
+        return self._query(job, alternate, scope, limit)
+
+    def _lookup_video(self, job, identity, scope):
+        # The public oEmbed endpoint only needs a video ID. Opening a link
+        # should not negotiate media formats or start playback.
+        url = 'https://www.youtube.com/watch?v=' + identity
+        endpoint = 'https://www.youtube.com/oembed?' + urlencode({'url': url, 'format': 'json'})
+        opener = build_opener(HTTPSHandler(context=self._https_context()), NoRedirects())
+        self._check(job)
+        try:
+            with opener.open(endpoint, timeout=8) as response:
+                raw = response.read(65537)
+                if len(raw) > 65536 or response.headers.get_content_type() != 'application/json':
+                    raise ProviderError('YouTube returned an invalid link preview.')
+                info = json.loads(raw)
+        except HTTPError as error:
+            error.close()
+            raise ProviderError('YouTube could not open this link. Check that the video is public.') from None
+        self._check(job)
+        if not isinstance(info, dict) or info.get('type') != 'video' or not _text(info.get('title'), 300):
+            raise ProviderError('YouTube did not return a preview for this link.')
+        item = normalize({'id': identity, 'url': url, 'title': info['title'],
+                          'channel': info.get('author_name')}, scope, strict_identity=True)
+        return [item]
 
     def _public(self, item):
         value = dict(item)
@@ -444,21 +568,14 @@ class Discovery:
         profile = []
         with self.lock:
             epoch = self.epoch
+            profile_epoch = self.profile_epoch
         if action == 'search':
             query = body.get('query')
             if not isinstance(query, str) or not 1 <= len(query.strip()) <= 256 or any(ord(c) < 32 for c in query):
                 raise ValueError('Enter a search between 1 and 256 characters.')
             query = query.strip()
-            if scope == 'songs':
-                target = 'https://music.youtube.com/search?' + urlencode({'q': query}) + '#songs'
-            elif scope in ('videos', 'all'):
-                target = f'ytsearch{limit}:{query}'
-            else:
-                parameters = {'search_query': query}
-                if scope in ('artists', 'playlists'):
-                    parameters['sp'] = 'EgIQAg==' if scope == 'artists' else 'EgIQAw=='
-                target = 'https://www.youtube.com/results?' + urlencode(parameters)
-            key = (action, scope, query, limit)
+            linked_id = _youtube_link(query) if self.verify_playback and scope in ('all', 'videos', 'songs') else None
+            key = ('recording', scope, linked_id) if linked_id else (action, scope, query, limit)
         elif action == 'browse':
             item = self._issued(body.get('item'))
             if item['kind'] not in ('artist', 'playlist', 'album'):
@@ -507,12 +624,11 @@ class Discovery:
             if action == 'recommend':
                 queries, heard = planned_queries, planned_heard
                 buckets = []
-                for query in queries:
+                failure = None
+                for term in queries:
                     self._check(job)
                     try:
-                        buckets.append(self._query(job, f'ytsearch12:{query}' if lane == 'videos' else
-                                                   'https://music.youtube.com/search?' + urlencode({'q': query}) + '#songs',
-                                                   'videos' if lane == 'videos' else 'songs', 12))
+                        buckets.append(self._search(job, term, 'videos' if lane == 'videos' else 'songs', 12))
                         # Render a useful first page without waiting for more searches.
                         useful = [row for row in buckets[-1] if row['kind'] in ('song', 'video') and
                                   (row['durationMs'] < 0 or 30000 <= row['durationMs'] <= 1800000)]
@@ -521,6 +637,9 @@ class Discovery:
                             break
                     except Cancelled:
                         raise
+                    except ProviderError as error:
+                        failure = error
+                        break
                     except Exception:
                         continue
                 items, seen, titles, creators = [], set(), set(), {}
@@ -541,13 +660,20 @@ class Discovery:
                     if len(items) >= limit:
                         break
                 if not buckets:
+                    if failure:
+                        raise failure
                     raise ValueError('Provider unavailable.')
+            elif action == 'search':
+                items = (self._lookup_video(job, linked_id, scope) if linked_id
+                         else self._search(job, query, scope, limit))
             else:
                 items = self._query(job, target, scope, limit)
             self._check(job)
             if items:
                 with self.lock:
-                    if epoch != self.epoch:
+                    # Recording a listen invalidates recommendations only. It
+                    # must not cancel a search while another song is playing.
+                    if profile_epoch != self.profile_epoch or (epoch != self.epoch and action == 'recommend'):
                         raise Cancelled()
                     temporary = cache_file.with_suffix('.' + secrets.token_hex(8) + '.tmp')
                     try:
@@ -574,6 +700,8 @@ class Discovery:
             if not job:
                 raise ValueError('This request expired. Try again.')
             value = {key: job[key] for key in ('status', 'items', 'error', 'progress')}
+            if job['status'] == 'failed' and 'youtube_id' in job and identity == self.latest_prepare:
+                value['openYouTube'] = True
             if 'item' in job:
                 value['item'] = self._public(job['item'])
             return value
@@ -638,6 +766,10 @@ class Discovery:
                 formats = ('bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
                            'best[height<=720][vcodec^=avc1][acodec^=mp4a]' if mode == 'video'
                            else 'bestaudio[ext=m4a]/best[ext=mp4][acodec^=mp4a]')
+                if self.verify_playback and mode == 'audio':
+                    # If AAC is absent, the bundled FFmpeg can still produce
+                    # an M4A from a public Opus or muxed stream.
+                    formats += '/bestaudio/best'
                 arguments = ['--format', formats, '--max-filesize', str(MAX_MEDIA), '--ffmpeg-location', str(self.ffmpeg),
                              '--output', str(workspace / ('selected.%(ext)s')), '--no-part',
                              '--no-write-info-json', '--no-write-thumbnail', '--no-write-subs', '--no-write-auto-subs']
@@ -648,7 +780,14 @@ class Discovery:
                 if self.verify_playback:
                     arguments += ['--no-simulate', '--print', 'after_move:%(id)s']
                 arguments += ['--', item['url']]
-                receipt = self._command(job, arguments, seconds=120, workspace=workspace, output_limit=65536)
+                try:
+                    receipt = self._command(job, arguments, seconds=120, workspace=workspace, output_limit=65536)
+                except ProviderError:
+                    self._check(job)
+                    if self.verify_playback:
+                        with self.lock:
+                            job['youtube_id'] = item['id']
+                    raise
                 self._check(job)
                 if self.verify_playback and receipt.decode('utf-8', errors='strict').splitlines() != [item['id']]:
                     raise ValueError('The downloaded recording does not match the selected YouTube result.')
@@ -662,6 +801,22 @@ class Discovery:
             finally:
                 shutil.rmtree(workspace, ignore_errors=True)
         return self._new('prepare', work)
+
+    def open_youtube(self, identity):
+        """Only the last failed playback can open, using the server-issued ID."""
+        with self.lock:
+            job = self.jobs.get(identity)
+            if (not self.verify_playback or sys.platform != 'darwin' or self.closed
+                    or identity != self.latest_prepare or not job or job['status'] != 'failed'
+                    or not _VIDEO.fullmatch(job.get('youtube_id', ''))):
+                raise ValueError('Select the recording again.')
+            video = job['youtube_id']
+        try:
+            subprocess.run(['/usr/bin/open', 'https://www.youtube.com/watch?v=' + video],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError('Could not open YouTube in your browser.') from None
 
     def select(self, identity):
         with self.lock:
@@ -745,6 +900,21 @@ class Discovery:
                 self.pictures.popitem(last=False)
         return picture
 
+    def _https_context(self):
+        with self.https_context_lock:
+            if self.https_context is None:
+                environment = self._tls_environment({'cancel': threading.Event()}) if self.verify_playback else None
+                context = ssl.create_default_context(cafile=environment['SSL_CERT_FILE']) if environment else ssl.create_default_context()
+                if sys.platform == 'darwin' and not os.environ.get('SSL_CERT_FILE') and not environment:
+                    # Match the packaged downloader: frozen OpenSSL CA paths
+                    # can point at the build machine rather than this Mac.
+                    roots = subprocess.run(['/usr/bin/security', 'find-certificate', '-a', '-p',
+                        '/System/Library/Keychains/SystemRootCertificates.keychain'],
+                        check=True, capture_output=True, timeout=15)
+                    context.load_verify_locations(cadata=roots.stdout.decode('ascii'))
+                self.https_context = context
+            return self.https_context
+
     def _load_image(self, identity):
         with self.lock:
             if identity in self.pictures:
@@ -766,19 +936,7 @@ class Discovery:
         except (OSError, ValueError, UnicodeError):
             pass
         request = Request(url, headers={'User-Agent': 'Blaze/1.0', 'Accept': 'image/jpeg,image/png,image/webp'})
-        with self.image_context_lock:
-            if self.image_context is None:
-                environment = self._tls_environment({'cancel': threading.Event()}) if self.verify_playback else None
-                context = ssl.create_default_context(cafile=environment['SSL_CERT_FILE']) if environment else ssl.create_default_context()
-                if sys.platform == 'darwin' and not os.environ.get('SSL_CERT_FILE') and not environment:
-                    # Match the packaged downloader: frozen OpenSSL CA paths
-                    # can point at the build machine rather than this Mac.
-                    roots = subprocess.run(['/usr/bin/security', 'find-certificate', '-a', '-p',
-                        '/System/Library/Keychains/SystemRootCertificates.keychain'],
-                        check=True, capture_output=True, timeout=15)
-                    context.load_verify_locations(cadata=roots.stdout.decode('ascii'))
-                self.image_context = context
-        opener = build_opener(HTTPSHandler(context=self.image_context), ImageRedirects())
+        opener = build_opener(HTTPSHandler(context=self._https_context()), ImageRedirects())
         try:
             response = opener.open(request, timeout=8)
         except HTTPError as error:

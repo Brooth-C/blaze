@@ -853,6 +853,11 @@ def create_server(studio, port=0):
                             selection_revision = studio.source_revision
                         self.json({'name': item['title'], 'item': item, 'mediaKind': media_kind(source),
                                    'sourceRevision': selection_revision})
+                    elif path == '/api/discovery-open-youtube' and studio.presentation == 'mac':
+                        if set(body) != {'requestId'} or not isinstance(body['requestId'], str):
+                            raise ValueError('Choose a playback request.')
+                        manager.open_youtube(body['requestId'])
+                        self.json({'ok': True})
                     elif path == '/api/discovery-cancel':
                         manager.cancel(body.get('requestId'))
                         self.json({'ok': True})

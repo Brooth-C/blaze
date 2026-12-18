@@ -11,10 +11,16 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from tools.build_macos_downloader import VERSIONS as DOWNLOADER_VERSIONS
+
 MODEL_URL = 'https://github.com/Brooth-C/blaze/releases/download/windows-v0.6.0/Blaze-Windows.zip'
 MODEL_SHA = '73bfa1bc0ce0657bb2792b5552c6614844fee3ebbea3bdccfa64ed4c659f96dc'
 NODE_SHA = {
     'arm64': 'cc04a76a09f79290194c0646f48fec40354d88969bec467789a5d55dd097f949',
+}
+YTDLP_NOTICES = {
+    'LICENSE': '7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c',
+    'THIRD_PARTY_LICENSES.txt': '510233b06ab5222b087d3384ac82ee3f369fde9991fb71e08175d88b72383584',
 }
 STEM_MODEL = {
     'file': 'scnet_cpu.onnx', 'bytes': 52271228,
@@ -272,13 +278,15 @@ def main():
         for member, target in ((prefix + '/bin/node', tools / 'node'), (prefix + '/LICENSE', notices / 'Node-LICENSE.txt')):
             with archive.extractfile(member) as source, target.open('wb') as output:
                 shutil.copyfileobj(source, output)
-    for name in ('LICENSE', 'THIRD_PARTY_LICENSES.txt'):
-        fetch(f'https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.10.26/{name}', notices / ('yt-dlp-' + name))
+    ytdlp, ejs = DOWNLOADER_VERSIONS['yt-dlp'], DOWNLOADER_VERSIONS['yt-dlp-ejs']
+    for name, sha in YTDLP_NOTICES.items():
+        fetch(f'https://raw.githubusercontent.com/yt-dlp/yt-dlp/{ytdlp}/{name}', notices / ('yt-dlp-' + name), sha)
     fetch('https://raw.githubusercontent.com/python/cpython/v3.12.10/LICENSE', notices / 'Python-LICENSE.txt')
     (notices / 'SOURCE-LINKS.txt').write_text(
-        'Node 22.20.0 is the unchanged official binary; yt-dlp is built from plain PyPI 2026.10.26 with EJS 0.8.0.\n'
+        f'Node 22.20.0 is the unchanged official binary. The downloader uses yt-dlp {ytdlp} and EJS {ejs} from PyPI.\n'
         'Node source: https://nodejs.org/dist/v22.20.0/node-v22.20.0.tar.gz\n'
-        'yt-dlp source: https://github.com/yt-dlp/yt-dlp/releases/download/2026.10.26/yt-dlp.tar.gz\n'
+        f'yt-dlp source: https://github.com/yt-dlp/yt-dlp/releases/download/{ytdlp}/yt-dlp.tar.gz\n'
+        f'EJS source: https://github.com/yt-dlp/ejs/tree/{ejs}\n'
         'Bundled third-party sources and notices: yt-dlp-THIRD_PARTY_LICENSES.txt.\n'
         'Optional GPL libraries are excluded from the separate downloader. Each tool remains independently replaceable.\n', encoding='utf-8')
     for path in tools.iterdir():

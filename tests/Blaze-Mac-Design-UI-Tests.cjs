@@ -83,6 +83,10 @@ async function fit(page,ids,message){
         });
         page.on('request',request=>{if(request.method()==='POST'&&request.url()===base+'/api/discovery-select')selections.push(request.postDataJSON());});
         page.on('request',request=>{if(request.method()==='POST'&&request.url()===base+'/api/discovery')searchRequests.push(request.postDataJSON());});
+        const failNextListing=()=>page.route('**/api/discovery?*',route=>route.fulfill({
+            json:{status:'failed',error:'YouTube is temporarily unavailable. Try again.'}
+        }),{times:1});
+        await failNextListing();
         // Isolate retained engine controls; default production layout has its own live suite.
         await page.goto(base);
         assert.equal(await page.title(),'Blaze');
@@ -91,6 +95,10 @@ async function fit(page,ids,message){
         await page.waitForFunction(()=>!!window.BlazeMac);
         await page.evaluate(()=>{window.BlazeMac.installNativeChrome({sidebar:true,search:true});window.BlazeMac.navigate('explore');});
         await page.waitForFunction(()=>document.body.dataset.nativeSidebar==='true');
+        await page.locator('#explore-retry').waitFor({state:'visible'});
+        assert.equal(await page.locator('.discovery-loading').count(),0,'A failed initial listing still appeared to be loading');
+        await fit(page,['explore-status','explore-retry'],'Initial failure hid the error or retry');
+        await page.locator('#explore-retry').click();
         await page.locator('.discovery-featured').first().waitFor();
         assert.equal(await page.locator('.discovery-featured').count(),3);
         assert.equal(await page.locator('.discovery-featured img').count(),3,'Featured artwork failed to load');
@@ -108,8 +116,43 @@ async function fit(page,ids,message){
 
         await page.evaluate(()=>{window.testMedia=document.getElementById('media');window.BlazeMac.search('acoustic');});
         await page.waitForFunction(()=>document.getElementById('explore-results').textContent.includes('acoustic acoustic session'));
+        // The browser handoff is opt-in and carries only the failed job identity.
+        const opens=[],openButton=page.getByRole('button',{name:'Open in YouTube',exact:true});
+        await page.route('**/api/discovery-open-youtube',route=>{
+            opens.push([route.request().method(),route.request().postDataJSON()]);
+            return route.fulfill({json:{ok:true}});
+        });
+        const failPlayback=async(status,openYouTube)=>{
+            await page.route('**/api/discovery?*',route=>route.fulfill({
+                json:{status,openYouTube,error:'Playback unavailable.'}
+            }),{times:1});
+            const prepared=page.waitForResponse(base+'/api/discovery-prepare');
+            await page.locator('.discovery-primary').first().click();
+            await page.waitForFunction(()=>document.getElementById('prepare-cancel').textContent==='Dismiss');
+            return (await (await prepared).json()).requestId;
+        };
+        for(const [status,allowed] of [['cancelled',true],['failed',false],['failed','true']]){
+            await failPlayback(status,allowed);
+            assert.equal(await openButton.count(),0);
+            await page.locator('#prepare-cancel').click();
+        }
+        await failPlayback('failed',true);
+        assert(await openButton.isVisible());
+        await page.locator('#prepare-cancel').click();
+        assert.equal(await page.locator('#open-youtube').count(),0);
+        const failedId=await failPlayback('failed',true);
+        await fit(page,['playback-message','open-youtube','prepare-cancel'],'YouTube action clipped');
+        assert.deepEqual(opens,[],'YouTube opened automatically');
+        await openButton.click();
+        await page.locator('#playback-status').waitFor({state:'hidden'});
+        assert.deepEqual(opens,[['POST',{requestId:failedId}]]);
+        await failPlayback('failed',true);
+        await page.evaluate(()=>window.BlazeDesktop.playbackError(Error('Other error')));
+        assert.equal(await openButton.count(),0,'Unrelated error retained the YouTube action');
+        await failPlayback('failed',true);
         await page.locator('.discovery-primary').first().click();
         await page.waitForFunction(()=>{const m=document.getElementById('media');return !m.paused&&m.currentTime>.1&&m.duration>29;});
+        assert.equal(await page.locator('#open-youtube').count(),0,'New playback retained a stale YouTube action');
         assert.equal(await page.locator('#now-dialog').evaluate(el=>el.open),false,'Mac selection interrupted browsing');
         assert.equal(await page.locator('#explore-panel').isVisible(),true);
         await page.locator('#mini-play').click();
@@ -216,6 +259,18 @@ async function fit(page,ids,message){
         }
         assert.equal(searchRequests.filter(row=>row.query==='cache alpha').length,1,'Repeated search missed the short-lived cache');
         assert.equal(searchRequests.find(row=>row.query==='cache alpha').limit,16);
+        await failNextListing();
+        await page.evaluate(()=>window.BlazeMac.search('offline query',true));
+        await page.locator('#explore-retry').waitFor({state:'visible'});
+        assert.match(await page.locator('#explore-status').innerText(),/temporarily unavailable/);
+        await fit(page,['explore-status','explore-retry'],'Compact search failure hid the error or retry');
+        assert.equal(await page.locator('#explore-results').getAttribute('aria-busy'),'false');
+        assert.equal(await page.locator('.discovery-card,.discovery-loading').count(),0,'Failed query exposed unrelated recordings');
+        await page.evaluate(()=>window.BlazeMac.search('cache alpha',true));
+        await page.waitForFunction(()=>document.getElementById('explore-results').textContent.includes('cache alpha acoustic session'));
+        assert.equal(searchRequests.filter(row=>row.query==='offline query').length,1,'Typing retried the previous failed query');
+        assert.equal(searchRequests.filter(row=>row.query==='cache alpha').length,1,'Previous results were not restored from cache');
+        assert(!await page.locator('#explore-retry').isVisible());
         await page.evaluate(()=>{window.BlazeMac.search('duplicate enter',true);window.BlazeMac.search('duplicate enter',true);});
         await page.waitForFunction(()=>document.getElementById('explore-results').textContent.includes('duplicate enter acoustic session'));
         assert.equal(searchRequests.filter(row=>row.query==='duplicate enter').length,1,'Enter submitted the same in-flight search twice');
@@ -257,12 +312,20 @@ async function fit(page,ids,message){
         await page.evaluate(()=>window.BlazeMac.search('many results',true));
         for(const count of [16,32,48,60]){
             await page.waitForFunction(count=>document.querySelectorAll('.discovery-card').length===count,count);
-            if(count===16)await page.evaluate(()=>{window.retainedSearchRow=document.querySelector('.discovery-card');window.retainedSearchImage=window.retainedSearchRow.querySelector('img');});
+            if(count===16){
+                await page.evaluate(()=>{window.retainedSearchRow=document.querySelector('.discovery-card');window.retainedSearchImage=window.retainedSearchRow.querySelector('img');});
+                await failNextListing();
+                await page.locator('#explore-more').click();
+                await page.locator('#explore-retry').waitFor({state:'visible'});
+                assert.equal(await page.locator('.discovery-card').count(),16,'Failed pagination removed useful results');
+                assert(await page.locator('#explore-more').isEnabled());
+                assert.equal(await page.locator('#explore-more').innerText(),'Try again');
+            }
             if(count>16)assert(await page.evaluate(()=>document.querySelector('.discovery-card')===window.retainedSearchRow&&document.querySelector('.discovery-card img')===window.retainedSearchImage),'More results rebuilt a retained row or its decoded thumbnail');
             if(count<60)await page.locator('#explore-more').click();
         }
         assert.equal(await page.locator('#explore-more').count(),0);
-        assert.deepEqual(searchRequests.filter(row=>row.query==='many results').map(row=>row.limit),[16,32,48,60]);
+        assert.deepEqual(searchRequests.filter(row=>row.query==='many results').map(row=>row.limit),[16,32,32,48,60]);
 
         // Hold the actual selection POST, beyond the preparation stage. A
         // native import must still win when that old request reaches the server.
