@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 from pathlib import Path
+import runpy
 import struct
 import sys
 import tempfile
@@ -47,6 +48,30 @@ class PianoSeparator:
             target.write_bytes(recording())
             rows[stem] = target
         return rows
+
+
+class PackagedPianoTests(unittest.TestCase):
+    def test_metal_receipt_requires_completed_non_silent_inference(self):
+        package_test = Path(__file__).with_name('Blaze-Mac-Package-Tests.py')
+        check = runpy.run_path(str(package_test))['packaged_metal_timing']
+        timing = {'backend': 'mlx-metal', 'completed': True, 'completed_chunks': 2,
+                  'silent_chunks': 0, 'inference_seconds': 1.25, 'metal_mask': True,
+                  'band_groups': 10, 'fused_residual_norm': True,
+                  'process_lifetime_peak_allocated_bytes': 1000000, 'fused_rotation': False}
+        prefix = 'BLAZE_SEPARATION_TIMING '
+        line = prefix + json.dumps(timing)
+        self.assertEqual(check('BLAZE_CHORD_DECODER rust\n' + line + '\n'), timing)
+        fallback = {**timing, 'fused_residual_norm': False, 'residual_norm_fallback': 'mismatch'}
+        self.assertEqual(check(prefix + json.dumps(fallback)), fallback)
+        for invalid in ('', line + '\n' + line, prefix + '{}'):
+            with self.assertRaises(AssertionError):
+                check(invalid)
+        for change in ({'backend': 'onnx'}, {'metal_mask': False}, {'completed': False}, {'silent_chunks': 2},
+                       {'band_groups': 62}, {'fused_residual_norm': False},
+                       {'completed_chunks': 0}, {'inference_seconds': 0}, {'inference_seconds': float('nan')},
+                       {'process_lifetime_peak_allocated_bytes': 0}):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                check(prefix + json.dumps({**timing, **change}))
 
 
 class PracticeTests(unittest.TestCase):
