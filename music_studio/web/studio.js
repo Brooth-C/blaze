@@ -481,7 +481,10 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
         if(!keepQueue)playbackQueue=nextItems.filter(entry=>!collection(entry));
         cancelPrepare();const generation=++prepareGeneration;preparing=true;if($('now-dialog').open)$('now-dialog').append($('playback-status'));$('playback-status').hidden=false;$('prepare-cancel').hidden=false;$('prepare-cancel').textContent='Cancel';setText('playback-message','Preparing '+item.title+'…');
         try{
-            const answer=await api('/api/discovery-prepare',{item,mode:item.kind==='video'?'video':'audio'});
+            // Direct practice only needs audio. Normal playback still requests
+            // video, and entering Practice from the player keeps that video.
+            const mode=item.kind==='video'&&!(macPresentation&&openStudio)?'video':'audio';
+            const answer=await api('/api/discovery-prepare',{item,mode});
             if(generation!==prepareGeneration){if(answer.requestId)api('/api/discovery-cancel',{requestId:answer.requestId}).catch(()=>{});return;}
             prepareRequest=answer.requestId;
             for(;;){
@@ -547,6 +550,10 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
     }
     const sameSearch=action=>action.action==='search'&&renderedPageAction?.action==='search'&&
         renderedPageAction.query===action.query&&renderedPageAction.filter===action.filter;
+    function clearResults(){
+        $('explore-results').replaceChildren();
+        nextItems=[];renderedPageKey='';renderedPageState=null;renderedPageAction=null;
+    }
     function renderPage(state,action){
         const target=$('explore-results'),items=(state.items||[]).filter(validItem);nextItems=items;
         const retained=macPresentation&&sameSearch(action)?target.querySelector('.discovery-list'):null;
@@ -611,8 +618,7 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
                 if(more&&sameSearch(action)&&action.limit>renderedPageAction.limit){
                     more.disabled=false;more.textContent='Try again';
                 }else{
-                    $('explore-results').replaceChildren();
-                    nextItems=[];renderedPageKey='';renderedPageState=null;renderedPageAction=null;
+                    clearResults();
                 }
             }
             setText('explore-status',errorText(error));$('explore-retry').hidden=false;
@@ -645,7 +651,23 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
         const query=$('explore-search').value.trim();
         const key=searchKey(query?{action:'search',query,filter:searchFilter,limit:16}:{action:'recommend',lane:'music',limit:24});
         if(macPresentation&&(pendingPageKey===key||scheduledSearchKey===key))return;
-        clearTimeout(searchTimer);scheduledSearchKey='';++pageGeneration;cancelPage();if(macPresentation){$('explore-results').inert=query.length>=2&&renderedPageAction?.query!==query;$('explore-results').setAttribute('aria-busy',String(query.length>=2));}const cached=macPresentation&&query?searchPages.get(searchKey({action:'search',query,filter:searchFilter,limit:16})):null;if(cached&&cached.expires>performance.now())submitSearch();else if(query.length>=2||!query){scheduledSearchKey=key;searchTimer=setTimeout(()=>{scheduledSearchKey='';submitSearch();},macPresentation?180:350);}else{setText('explore-status','Keep typing, or press Enter to search.');$('explore-results').setAttribute('aria-busy','false');$('explore-results').inert=false;}};
+        clearTimeout(searchTimer);scheduledSearchKey='';++pageGeneration;cancelPage();
+        if(macPresentation){
+            $('explore-retry').hidden=true;
+            $('explore-results').inert=query.length>=2&&renderedPageAction?.query!==query;
+            $('explore-results').setAttribute('aria-busy',String(query.length>=2));
+        }
+        const cached=macPresentation&&query?searchPages.get(key):null;
+        if(cached&&cached.expires>performance.now())submitSearch();
+        else if(query.length>=2||!query){
+            scheduledSearchKey=key;
+            searchTimer=setTimeout(()=>{scheduledSearchKey='';submitSearch();},macPresentation?180:350);
+        }else{
+            if(macPresentation)clearResults();
+            setText('explore-status','Keep typing, or press Enter to search.');
+            $('explore-results').setAttribute('aria-busy','false');$('explore-results').inert=false;
+        }
+    };
     for(const button of document.querySelectorAll('[data-discovery-filter]'))button.onclick=()=>{
         searchFilter=button.dataset.discoveryFilter;for(const other of document.querySelectorAll('[data-discovery-filter]')){other.classList.toggle('selected',other===button);other.setAttribute('aria-pressed',String(other===button));}if($('explore-search').value.trim())submitSearch();
     };
@@ -663,7 +685,7 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
         clearPlaybackError,
         mediaFormatChanged,
         selectSection:name=>{if(['explore','downloads','library','studio'].includes(name))showSection(name);},activeSection:()=>section,
-        sectionChanged:name=>{section=name;if(name==='explore'&&$('explore-retry').hidden&&!$('explore-results').children.length)loadPage(pageAction);},
+        sectionChanged:name=>{section=name;if(!macPresentation&&name==='explore'&&!$('explore-results').children.length)loadPage(pageAction);},
         mediaChanged,updatePlayer,cancelPreparation:cancelPrepare,playbackError:playerError,openPlayer:openNow,closePlayer:closeNow
     };
     // The native Mac adapter calls the same allowlisted navigation contract.
