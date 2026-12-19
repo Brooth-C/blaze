@@ -614,7 +614,7 @@ class DesktopDiscoveryHTTPTests(unittest.TestCase):
         original.write_bytes(b'user chose a different recording')
         self.studio.select_source(original, original.name)
         self.assertEqual(self.request('/api/discovery-select', {'requestId': identity, 'sourceRevision': 0})[0], 400)
-        self.assertEqual(self.studio.source, original)
+        self.assertEqual(self.studio.source, original.resolve())
         self.assertEqual(self.studio.name, 'New import.wav')
         status, _, raw = self.request('/api/discovery-select', {'requestId': identity, 'sourceRevision': 1})
         self.assertEqual(status, 200)
