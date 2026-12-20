@@ -144,33 +144,45 @@ class PracticeSessions:
                 if job:
                     key = manager.recording_identity(job)
                     original = manager.recording_source(job)
-                    title = next(item['sourceName'] for item in manager.snapshot()['sessions'] if item['jobId'] == job)
+                    title = manager.sessions[job]['value']['sourceName']
                     return key, original, title, False, revision
                 return self.studio.source_identity(source), source, self.studio.name, self.studio.imported, revision
-            except (OSError, ValueError, StopIteration):
+            except (OSError, ValueError, KeyError):
                 if required:
                     raise ValueError('The original recording is missing. Open it again before saving practice.') from None
                 return None
 
     def _piano_job(self, key):
+        return self._piano_jobs({key}).get(key)
+
+    def _piano_jobs(self, keys):
+        """Find the newest intact pair for each recording in one history scan."""
         manager = self.studio.stems
-        if manager is None:
-            return None
+        if manager is None or not keys:
+            return {}
+        pairs = {}
         with self.studio.lock:
-            # Avoid rebuilding the complete public stem history for every
-            # saved-practice row in a snapshot.
-            for identity, session in reversed(list(manager.sessions.items())):
-                if session['value'].get('mode') != 'piano':
+            # Only copy references. Each file check takes the lock separately
+            # so loading a large library needn't block playback throughout.
+            candidates = list(manager.sessions.items())
+        for identity, session in reversed(candidates):
+            if session['value'].get('mode') != 'piano':
+                continue
+            key = session.get('source_key')
+            if key is not None and (key not in keys or key in pairs):
+                continue
+            try:
+                key = manager.recording_identity(identity)
+                if key not in keys or key in pairs:
                     continue
-                try:
-                    if manager.recording_identity(identity) == key:
-                        manager.file(identity, 'piano')
-                        manager.file(identity, 'accompaniment')
-                        manager.recording_source(identity)
-                        return identity
-                except (OSError, ValueError):
-                    continue
-        return None
+                manager.file(identity, 'piano')
+                manager.file(identity, 'accompaniment')
+                pairs[key] = identity
+                if len(pairs) == len(keys):
+                    break
+            except (OSError, ValueError):
+                continue
+        return pairs
 
     def _valid_original(self, row):
         try:
@@ -178,13 +190,10 @@ class PracticeSessions:
         except (OSError, ValueError, RuntimeError):
             return False
 
-    def _available(self, row):
-        return bool(self._piano_job(row['identity'])) or self._valid_original(row)
-
-    def _public(self, row):
+    def _public(self, row, pair):
         return {'id': row['id'], 'recordingId': recording_id(row['identity']), 'title': row['title'],
                 'updatedAt': row['updatedAt'], 'settings': dict(row['settings']),
-                'pianoJobId': self._piano_job(row['identity']), 'available': self._available(row)}
+                'pianoJobId': pair, 'available': bool(pair) or self._valid_original(row)}
 
     def _live_result(self, key):
         with self.studio.lock:
@@ -194,7 +203,7 @@ class PracticeSessions:
 
     def _guide(self, key, row):
         result = self._live_result(key)
-        if result is None and row is not None and self._available(row):
+        if result is None and row is not None:
             identity = row.get('analysisId')
             if identity:
                 result = self.studio.store.load(identity)
@@ -213,13 +222,25 @@ class PracticeSessions:
             with self.studio.lock:
                 revision = self.studio.source_revision
                 origin = self._origin()
-            key = origin[0] if origin else None
-            current = next((row for row in self.records.values() if row['identity'] == key), None)
-            return {'sessions': [self._public(row) for row in sorted(self.records.values(), key=lambda row: row['updatedAt'], reverse=True)],
-                    'current': self._public(current) if current else None,
+                key = origin[0] if origin else None
+                pair = self._piano_job(key) if key else None
+                # A fast result is still playable and exportable while the
+                # user returns to Original to request the higher overlap.
+                needs_upgrade = (bool(pair) and self.studio.piano_speed == 'quality' and
+                                 self.studio.stems.sessions[pair]['value'].get('pianoSpeed') == 'fast')
+                # Waveform loading may still be pending in Practice. Check
+                # the selected file before starting a new job from Original.
+                can_upgrade = needs_upgrade and self.studio.stems.selected_stem() == 'source'
+            rows = sorted(self.records.values(), key=lambda row: row['updatedAt'], reverse=True)
+            pairs = self._piano_jobs({row['identity'] for row in rows if row['identity'] != key})
+            pairs[key] = pair
+            sessions = [self._public(row, pairs.get(row['identity'])) for row in rows]
+            current = next((item for row, item in zip(rows, sessions) if row['identity'] == key), None)
+            guide_row = self.records[current['id']] if current and current['available'] else None
+            return {'sessions': sessions, 'current': current,
                     'sourceRevision': revision, 'recordingId': recording_id(key) if key else None,
-                    'pianoJobId': self._piano_job(key) if key else None,
-                    'guide': self._guide(key, current) if key else None}
+                    'pianoJobId': pair, 'pianoNeedsUpgrade': needs_upgrade, 'pianoCanUpgrade': can_upgrade,
+                    'guide': self._guide(key, guide_row) if key else None}
 
     def remember_analysis(self, key, result):
         if isinstance(result, dict) and result.get('analysis_stage') == 'chords':
@@ -304,7 +325,9 @@ class PracticeSessions:
                        'analysisId': result.get('analysis_id') if result else existing.get('analysisId') if existing else None}
                 self._write(row)
                 self.records[identity] = row
-                return dict(self.snapshot(), saved=self._public(row))
+                state = self.snapshot()
+                state['saved'] = next(item for item in state['sessions'] if item['id'] == identity)
+                return state
             except Exception:
                 if not existing and stream:
                     shutil.rmtree(self.media_root / identity, ignore_errors=True)
@@ -343,4 +366,6 @@ class PracticeSessions:
                         notice = 'The saved piano tracks are unavailable. Opened the original recording.'
                 else:
                     raise ValueError('The saved recording is missing or has changed. Open the recording again to start a new practice session.')
-            return dict(self.snapshot(), opened=self._public(row), settings=settings, notice=notice)
+            state = self.snapshot()
+            opened = next(item for item in state['sessions'] if item['id'] == identity)
+            return dict(state, opened=opened, settings=settings, notice=notice)

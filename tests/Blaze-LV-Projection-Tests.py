@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
@@ -40,6 +41,17 @@ def assert_reference_output(test, filters, spectrum, actual, expected):
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_filter_indices_are_computed_once_across_spectral_blocks(self):
+        rng = np.random.default_rng(327)
+        filters = rng.normal(size=(8, 513)).astype(np.complex64)
+        filters[0] = 0
+        filters[1:, ::3] = 0
+        audio = rng.normal(size=512 * 512).astype(np.float32)
+        with patch.object(lv.np, 'flatnonzero', wraps=np.flatnonzero) as indices:
+            response = lv._response(audio, filters, 1024, 512, np.ones(1024))
+        self.assertEqual(response.shape, (len(filters), 513))
+        self.assertEqual(indices.call_count, len(filters))
+
     def test_original_filters_and_partial_blocks_are_bit_identical(self):
         frontend = object.__new__(lv.PortableLVFrontend)
         frontend._filter_cache = {}

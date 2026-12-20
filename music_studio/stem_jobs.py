@@ -85,6 +85,8 @@ class StemJobs:
                   'originalStamp': list(session['original_stamp']),
                   'files': {stem: str(path.resolve().relative_to(directory))
                             for stem, path in session['files'].items()}}
+        if value['mode'] == 'piano':
+            record['pianoSpeed'] = value['pianoSpeed']
         temporary = directory / ('.session-' + uuid.uuid4().hex + '.tmp')
         try:
             with temporary.open('x', encoding='utf-8') as stream:
@@ -153,6 +155,12 @@ class StemJobs:
                                    for stem in OUTPUTS[mode]],
                          'original': {'id': 'source', 'label': 'Original', 'filename': filename,
                                       'mediaKind': kind}}
+                if mode == 'piano':
+                    # Earlier versions always used half-window overlap.
+                    speed = record.get('pianoSpeed', 'quality')
+                    if speed not in ('quality', 'fast'):
+                        continue
+                    value['pianoSpeed'] = speed
                 recovered.append((created, identity, {'value': value, 'files': paths,
                                   'source': Path(source_key[0]), 'sourceRevision': None,
                                   'source_key': source_key, 'directory': directory,
@@ -244,6 +252,9 @@ class StemJobs:
             if not isinstance(mode, str) or mode not in OUTPUTS:
                 raise ValueError('Choose stem separation or piano isolation.')
             expected = OUTPUTS[mode]
+            # Capture once. Changing preferences while a song is separating
+            # only affects the next job, including its persisted metadata.
+            piano_speed = self.studio.piano_speed if mode == 'piano' else None
             source = self.studio.source
             if source is None or not source.is_file():
                 raise ValueError('Open an audio or video recording first.')
@@ -330,6 +341,8 @@ class StemJobs:
                             separator = implementation(self.models, self.studio.ffmpeg, runtime_backend='cpu')
                         else:
                             separator = implementation(self.models, self.studio.ffmpeg)
+                    if mode == 'piano':
+                        separator.piano_speed = piano_speed
                     outputs = separator.separate(input_path, pending, progress=progress, cancel_event=cancel)
                     if cancel.is_set():
                         return
@@ -353,6 +366,8 @@ class StemJobs:
                         files['source'] = (final / 'original' / original_name).resolve()
                         video = source.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v')
                         metadata = {key: self.value[key] for key in ('jobId', 'sourceName', 'sourceRevision', 'mode')}
+                        if mode == 'piano':
+                            metadata['pianoSpeed'] = piano_speed
                         download_name = source_name.replace('/', '_').replace('\\', '_')
                         if source.suffix and Path(download_name).suffix.lower() != source.suffix.lower():
                             download_name += source.suffix.lower()

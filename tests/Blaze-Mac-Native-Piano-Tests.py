@@ -50,6 +50,79 @@ def read_output(path):
 
 
 class NativePianoTests(unittest.TestCase):
+    def test_fast_windows_keep_full_context_and_cover_every_frame(self):
+        from music_studio.mlx_piano import MlxPianoSeparator
+        for engine in (NativePianoSeparator(), MlxPianoSeparator()):
+            self.assertEqual(engine.piano_speed, 'quality')
+            song = 150 * 44100
+            self.assertEqual(len(engine._window_plan(song)[2]), 16)
+            engine.piano_speed = 'fast'
+            for count, expected in ((1, 1), (SEGMENT // 2, 1), (SEGMENT, 1),
+                                    (SEGMENT + 1, 2), (36 * 44100, 2),
+                                    (36 * 44100 + 1, 2), (38 * 44100, 2),
+                                    (38 * 44100 + 1, 3), (song, 9), (7199 * 44100 + 1, 400)):
+                with self.subTest(count=count, engine=type(engine).__name__):
+                    border, total, starts = engine._window_plan(count)
+                    self.assertEqual(len(starts), expected)
+                    self.assertEqual(starts[0], 0)
+                    self.assertLess(starts[-1], border + count)
+                    self.assertGreaterEqual(total, border + count)
+                    if len(starts) > 1:
+                        self.assertEqual(starts[-1] + SEGMENT, total)
+                        self.assertGreaterEqual(SEGMENT - starts.step, 2 * 44100)
+                        self.assertLessEqual(total - count - 2 * border, 1)
+                        self.assertGreater(count, SEGMENT + (expected - 2) * 18 * 44100)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
+    def test_fast_join_crossfades_and_keeps_the_last_sample(self):
+        # Give adjacent windows different predictions. Both channels must
+        # transition across the full overlap, including the two endpoints.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / 'join.wav'
+            original = write_source(source, 36 * 44100)
+            engine = Controlled()
+            engine.piano_speed = 'fast'
+            def estimate(level):
+                return np.full((2, 2, SEGMENT), level, dtype=np.float32)
+            with patch.object(engine, '_chunk', side_effect=[estimate(0), estimate(.25)]) as predict:
+                paths = engine.separate(source, root / 'out')
+            self.assertEqual(predict.call_count, 2)
+            piano, backing = (read_output(paths[k]) for k in paths)
+            ramp = np.linspace(0, .25, 2 * 44100, dtype='float32')
+            for channel in piano.T:
+                np.testing.assert_array_equal(channel[:17 * 44100], 0)
+                np.testing.assert_allclose(channel[17 * 44100:19 * 44100], ramp, atol=3e-8)
+                np.testing.assert_array_equal(channel[19 * 44100:], .25)
+            np.testing.assert_allclose(piano + backing, original, atol=1e-7)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
+    def test_fast_mlx_writer_matches_serial_with_full_and_partial_tails(self):
+        from music_studio.mlx_piano import MlxPianoSeparator
+        for count, windows in ((SEGMENT, 1), (SEGMENT + 1, 2), (38 * 44100, 2), (38 * 44100 + 13, 3)):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                source = root / 'original.wav'
+                original = write_source(source, count)
+                reference, engine = Controlled(), MlxPianoSeparator()
+                reference.piano_speed = engine.piano_speed = 'fast'
+                baseline = reference.separate(source, root / 'serial')
+                progress = []
+                def predict(features, event, *, check):
+                    check()
+                    return reference._masked_spectrum(features, event)
+                with patch.object(engine, '_load'), patch.object(engine, '_masked_spectrum', wraps=predict) as infer:
+                    outputs = engine.separate(source, root / 'parallel', lambda f, _: progress.append(f))
+                self.assertEqual(infer.call_count, windows)
+                self.assertEqual(progress, sorted(progress))
+                self.assertEqual(progress[-1], 1)
+                for stem in ('piano', 'accompaniment'):
+                    self.assertEqual(outputs[stem].read_bytes(), baseline[stem].read_bytes())
+                piano, backing = (read_output(outputs[k]) for k in outputs)
+                self.assertEqual(piano.shape, original.shape)
+                self.assertTrue(np.isfinite(piano).all() and np.isfinite(backing).all())
+                np.testing.assert_allclose(piano + backing, original, atol=1e-7)
+
     def test_mlx_load_and_decode_overlap_on_distinct_threads(self):
         from music_studio.mlx_piano import MlxPianoSeparator
         owner = threading.get_ident()

@@ -17,6 +17,7 @@ import shutil
 import os
 import ssl
 import signal
+from stat import S_ISREG
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,7 @@ _IMAGES = {'i.ytimg.com', 'i9.ytimg.com', 'yt3.ggpht.com', 'lh3.googleuserconten
 _SOURCE_HOSTS = {'www.youtube.com', 'youtube.com', 'music.youtube.com', 'youtu.be'}
 MAX_MEDIA = 512 * 1024 * 1024
 MAX_CACHE = 1024 * 1024 * 1024
+MAX_PLAYBACK_FILES = 6
 
 def _text(value, limit):
     if not isinstance(value, str):
@@ -271,6 +273,8 @@ class Discovery:
         self.art_directory.mkdir(exist_ok=True)
         self.tools, self.ffmpeg = Path(tools), Path(ffmpeg)
         self.verify_playback, self.latest_prepare = verify_playback, None
+        self.playback_order_path = self.directory / 'playback-order'
+        self.playback_order = self._load_playback_order() if verify_playback else []
         self.lock = threading.RLock()
         self.jobs, self.metadata, self.images = OrderedDict(), OrderedDict(), OrderedDict()
         self.pictures, self.issued = OrderedDict(), OrderedDict()
@@ -728,20 +732,66 @@ class Discovery:
             job['future'].cancel()
         self._stop_process(process)
 
-    def _prune(self):
-        files = sorted((p for p in self.cache_directory.iterdir() if p.is_file() and not p.is_symlink()),
-                       key=lambda path: path.stat().st_mtime, reverse=True)
-        pinned = self.pinned if self.pinned in files else None
-        total, count = (pinned.stat().st_size, 1) if pinned else (0, 0)
-        for path in files:
-            if path == pinned:
+    def _load_playback_order(self):
+        # Only hashed basenames are stored, most recently used first.
+        try:
+            if S_ISREG(self.playback_order_path.lstat().st_mode):
+                with self.playback_order_path.open('rb') as stream:
+                    order = stream.read(65 * MAX_PLAYBACK_FILES + 1).splitlines()
+                if len(order) <= MAX_PLAYBACK_FILES and all(re.fullmatch(rb'[a-f0-9]{64}', key) for key in order):
+                    return order
+        except OSError:
+            pass
+        return []
+
+    def _remember_playback_order(self, order):
+        if order == self.playback_order:
+            return
+        self.playback_order = order
+        temporary = self.playback_order_path.with_suffix('.' + secrets.token_hex(8) + '.tmp')
+        try:
+            with temporary.open('xb') as stream:
+                stream.write(b'\n'.join(order))
+            temporary.replace(self.playback_order_path)
+        except OSError:
+            # A read-only cache must not block playback.
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _prune(self, recent=None):
+        # On Mac, mtime is part of the recording identity for separation,
+        # analysis and saved practice. Never touch the media just to mark a
+        # replay. The index only ranks files found here, never supplies paths.
+        ranks = {key: i for i, key in enumerate(reversed(self.playback_order), 1)}
+        files, keys = {}, {}
+        for path in self.cache_directory.iterdir():
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
                 continue
-            size = path.stat().st_size
-            if total + size > MAX_CACHE or count >= 6:
-                path.unlink(missing_ok=True)
-            else:
+            if S_ISREG(info.st_mode):
+                files[path] = info
+                if self.verify_playback:
+                    keys[path] = hashlib.sha256(os.fsencode(path.name)).hexdigest().encode('ascii')
+        def priority(path):
+            return path == recent, ranks.get(keys.get(path), 0), files[path].st_mtime_ns
+        pinned = self.pinned if self.pinned in files else None
+        total, count = (files[pinned].st_size, 1) if pinned else (0, 0)
+        kept = []
+        for path in sorted(files, key=priority, reverse=True):
+            if path != pinned:
+                size = files[path].st_size
+                if total + size > MAX_CACHE or count >= MAX_PLAYBACK_FILES:
+                    path.unlink(missing_ok=True)
+                    continue
                 total += size
                 count += 1
+            if self.verify_playback:
+                kept.append(keys[path])
+        if self.verify_playback:
+            self._remember_playback_order(kept)
 
     def prepare(self, body):
         item = self._issued(body.get('item'), True)
@@ -754,10 +804,15 @@ class Discovery:
         destination = self.cache_directory / (('verified-v1-' if self.verify_playback else '') + item['id'] + '-' + mode + suffix)
 
         def work(job):
-            if destination.is_file() and 0 < destination.stat().st_size <= MAX_MEDIA:
+            try:
+                cached = destination.lstat()
+            except FileNotFoundError:
+                cached = None
+            if cached and S_ISREG(cached.st_mode) and 0 < cached.st_size <= MAX_MEDIA:
                 with self.lock:
-                    destination.touch()
-                    self._prune()
+                    if not self.verify_playback:
+                        destination.touch()
+                    self._prune(destination if self.verify_playback else None)
                 return {'path': destination, 'item': item, 'progress': 'Ready to play.'}
             workspace = Path(tempfile.mkdtemp(prefix='prepare-', dir=self.cache_directory))
             try:
@@ -796,7 +851,7 @@ class Discovery:
                     raise ValueError('No playable recording.')
                 with self.lock:
                     source.replace(destination)
-                    self._prune()
+                    self._prune(destination if self.verify_playback else None)
                 return {'path': destination, 'item': item, 'progress': 'Ready to play.'}
             finally:
                 shutil.rmtree(workspace, ignore_errors=True)

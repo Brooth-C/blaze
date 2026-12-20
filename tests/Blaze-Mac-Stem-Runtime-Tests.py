@@ -20,6 +20,32 @@ SHA = 'a' * 64
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_fast_metal_benchmark_counts_executed_and_silent_windows_separately(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / 'song.wav'
+            source.write_bytes(b'controlled recording')
+            output = root / 'report'
+            engine = Mock(silent_chunks=1, mlx_records=[{'seconds': .25}] * 8)
+            engine.runtime.records = []
+            engine.separate.return_value = {'piano': source, 'accompaniment': source}
+            args = ['benchmark', '--source', str(source), '--models', str(root / 'models'),
+                    '--output', str(output), '--backend', 'mlx', '--piano-speed', 'fast', '--runs', '1']
+            with patch.dict('os.environ', {}, clear=True), patch('sys.argv', args), \
+                 patch('tools.benchmark_macos_stems.sys.platform', 'darwin'), \
+                 patch('tools.benchmark_macos_stems.platform.machine', return_value='arm64'), \
+                 patch('tools.benchmark_macos_stems.platform.mac_ver', return_value=('26.0', (), '')), \
+                 patch('tools.benchmark_macos_stems.command', return_value='150'), \
+                 patch('importlib.metadata.version', return_value='0.32.3'), \
+                 patch('music_studio.mlx_piano.MlxPianoSeparator', return_value=engine):
+                benchmark_main()
+            report = json.loads((output / 'benchmark.json').read_text())
+            self.assertEqual(engine.piano_speed, 'fast')
+            self.assertEqual(report['piano_speed'], 'fast')
+            self.assertEqual(report['runs'][0]['inference_windows'], 8)
+            self.assertEqual(report['runs'][0]['silent_windows'], 1)
+
     def test_legacy_benchmark_counts_its_actual_onnx_sessions(self):
         import json
         with tempfile.TemporaryDirectory() as d:

@@ -164,6 +164,7 @@ class MlxPianoSeparator(NativePianoSeparator):
             records = self.mlx_records[first_record:]
             print('BLAZE_SEPARATION_TIMING ' + json.dumps({
                 'backend': 'mlx-metal', 'completed': completed,
+                'piano_speed': self.piano_speed,
                 'total_seconds': round(time.monotonic()-started, 3),
                 'model_load_seconds': round(self.load_seconds, 3),
                 'inference_seconds': round(sum(row['seconds'] for row in records), 3),

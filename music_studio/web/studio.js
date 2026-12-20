@@ -31,36 +31,58 @@ function updatePlayback(){window.BlazeDesktop?.updatePlayer();$('previous').setA
 function applyResult(value){result=value;if(globalThis.BlazePracticeEngine)window.dispatchEvent(new Event('blaze-mac-analysis-changed'));flowMap=BlazeFlow.build(result,result?.rhythm_correction);flowGroup=-1;populateRhythm();current=indexAt(media.currentTime);$('empty-wave').hidden=!!result||!!sourceName;$('key').textContent=(result?.key||'—');$('bpm').textContent=result?.rhythm_correction?.mode==='grid'?result.rhythm_correction.bpm+' (manual)':(result?.tempo_bpm?String(result.tempo_bpm):'—');$('duration').textContent=time(result?.duration||media.duration);$('edit').disabled=!result||result.analysis_stage==='chords';$('export-json').disabled=!result;$('export-csv').disabled=!result;$('model-info').textContent=result?`${result.model.name} · ${result.analysis_seconds}s analysis · N: no chord · results and corrections saved locally`:'Ready for local music analysis.';cards();wave();diagram();timeline();songDetails();paintFlow();}
 const macPresentation=document.documentElement.dataset.presentation==='mac';
 const statePollDelay=()=>macPresentation?(document.hidden?5000:busy?500:2000):750;
-let displayedRevision, savedRhythmBackend, rhythmSave, lastRhythmSavePoll=0;
-function syncRhythmBackend(backend,ticket){
-    if(!macPresentation||rhythmSave||ticket<=lastRhythmSavePoll)return;
-    if(backend!=='coreml'&&backend!=='cpu')return;
-    if(savedRhythmBackend===backend)return;
-    savedRhythmBackend=backend;
-    $('rhythm-backend').value=backend;
-    $('rhythm-backend-setting').hidden=false;
-}
-if(macPresentation){
-    const processor=$('rhythm-backend'),message=$('rhythm-backend-message');
-    processor.onchange=()=>{
-        if(rhythmSave)return;
-        processor.disabled=true;
+let displayedRevision;
+function macPreference(id,{field,parameter,success,error}){
+    if(!macPresentation)return;
+    const select=$(id),message=$(id+'-message');
+    const choices=new Set(Array.from(select.options,option=>option.value));
+    let saved,pending,lastSavePoll=0;
+    select.onchange=()=>{
+        if(pending)return;
+        select.disabled=true;
         message.hidden=false;
         message.textContent='Saving…';
-        rhythmSave=api('/api/rhythm-backend',{backend:processor.value}).then(saved=>{
-            savedRhythmBackend=saved.rhythmBackend;
-            message.textContent='Applies to the next new analysis.';
+        pending=api('/api/'+id,{[parameter]:select.value}).then(async response=>{
+            if(!choices.has(response[field]))throw Error('Invalid preference.');
+            saved=response[field];
+            message.textContent=await success();
+            return true;
         }).catch(()=>{
-            message.textContent='Could not save the rhythm processor. Try again.';
+            message.textContent=error;
+            return false;
         }).finally(()=>{
             // Ignore state requests started before this save completed.
-            lastRhythmSavePoll=statePollSerial;
-            processor.value=savedRhythmBackend;
-            processor.disabled=false;
-            rhythmSave=null;
+            lastSavePoll=statePollSerial;
+            select.value=saved;
+            select.disabled=false;
+            pending=null;
         });
     };
+    return {
+        get pending(){return pending;},
+        sync(state,ticket){
+            const value=state[field];
+            if(pending||ticket<=lastSavePoll||saved===value||!choices.has(value))return;
+            saved=select.value=value;
+            $(id+'-setting').hidden=false;
+        }
+    };
 }
+const rhythmProcessor=macPreference('rhythm-backend',{
+    field:'rhythmBackend',parameter:'backend',
+    success:()=>'Applies to the next new analysis.',
+    error:'Could not save the rhythm processor. Try again.'
+});
+const pianoSpeedSetting=macPreference('piano-speed',{
+    field:'pianoSpeed',parameter:'speed',
+    success:async()=>{
+        await window.BlazeMacPractice?.refresh({fresh:true});
+        return window.BlazeMacPractice?.snapshot().pianoNeedsUpgrade
+            ?'Choose Original, then Piano or Backing to prepare this song again.'
+            :'Applies to the next separation.';
+    },
+    error:'Could not save piano separation speed. Try again.'
+});
 async function refresh(afterAnalysis){
     const ticket=++statePollSerial;
     clearTimeout(studioTimer);
@@ -86,7 +108,8 @@ async function refresh(afterAnalysis){
             state.result=result;
         }
         displayedRevision=state.analysisRevision;
-        syncRhythmBackend(state.rhythmBackend,ticket);
+        rhythmProcessor?.sync(state,ticket);
+        pianoSpeedSetting?.sync(state,ticket);
         const busyChanged=busy!==state.busy,previousResult=result;
         if(firstStudioState){firstStudioState=false;if(state.name)showSection('studio');}busy=state.busy;analysisTask=state.analysisTask||null;$('status').textContent=state.progress;$('cancel').hidden=!busy;$('analyze').disabled=busy||analysisRequested||!state.name;$('import').disabled=analysisBlocksSelection()||importing;if(state.name!==sourceName||(state.name&&state.sourceRevision!==sourceRevision)){sourceRevision=state.sourceRevision;sourceName=state.name;if(!state.result&&result)applyResult(null);$('empty-wave').hidden=!!sourceName;$('error').hidden=true;$('filename').textContent=sourceName||'Your music, on your device';media.pause();if(sourceName)media.src='/media?token='+encodeURIComponent(token)+'&revision='+mediaSession+'-'+(++mediaRevision)+(Number.isSafeInteger(state.sourceRevision)?'&sourceRevision='+state.sourceRevision:'');else media.removeAttribute('src');media.classList.toggle('audio-only',state.mediaKind?state.mediaKind!=='video':state.discoveryItem?state.discoveryItem.kind!=='video':!/\.(mp4|webm|mkv|mov|m4v)$/i.test(sourceName));media.controls=!media.classList.contains('audio-only');media.load();loopStart=loopEnd=null;updateLoop();$('preview-title').textContent=media.classList.contains('audio-only')?'Audio':'Video Preview';$('audio-preview').hidden=!media.classList.contains('audio-only');$('audio-preview').textContent='♫ Local audio · '+sourceName;window.BlazeDesktop?.mediaChanged(state);}const identity=state.resultUnchanged?lastResultId:state.result?JSON.stringify([state.result.analysis_id,state.result.analysis_seconds,state.result.analysis_stage,state.result.rhythm_status,state.result.chords.filter(e=>e.edited),state.result.rhythm_correction]):'';if(identity!==lastResultId){lastResultId=identity;applyResult(state.result);}if(!state.name)media.classList.add('audio-only');if(state.error)failure(Error(state.error));
         // Starting or cancelling before a preview can leave the result unchanged.
@@ -115,7 +138,7 @@ $('analyze').onclick=async()=>{
     $('analyze').disabled=true;
     try{
         $('error').hidden=true;
-        if(rhythmSave)await rhythmSave;
+        if(rhythmProcessor?.pending)await rhythmProcessor.pending;
         if(revision!==sourceRevision)return;
         await api('/api/analyze',macPresentation?{model,sourceRevision:revision}:{model});
         await refresh();

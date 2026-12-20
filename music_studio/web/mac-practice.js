@@ -86,8 +86,14 @@
   const revision=sourceRevision;if(meta.sourceRevision!==revision){saveMessage='Reading song…';update();await refreshMetadata();if(sourceRevision!==revision||meta.sourceRevision!==revision)return;if(saving){saveAgain=true;return;}}const key=meta.recordingId;
   saving=true;saveAgain=false;saveMessage='Saving practice…';error='';update();
   try{
-   const value=settings(),answer=await api('/api/practice-save',{sourceRevision:revision,...(meta.current?.id?{sessionId:meta.current.id}:{}),...value});
-   if(key===meta.recordingId&&revision===sourceRevision){meta=answer;lastSavedFingerprint=fingerprint(value);lastControlsFingerprint=lastSavedFingerprint;lastSaveAt=performance.now();saveMessage='Saved on this Mac';}
+   const serial=metadataSerial,value=settings(),answer=await api('/api/practice-save',{sourceRevision:revision,...(meta.current?.id?{sessionId:meta.current.id}:{}),...value});
+   if(key===meta.recordingId&&revision===sourceRevision){
+    // A delayed autosave can predate a new pair or separation preference.
+    if(serial===metadataSerial&&!metadataBusy)meta=answer;
+    else await refreshMetadata({fresh:true});
+    if(key!==meta.recordingId||revision!==sourceRevision)return;
+    lastSavedFingerprint=fingerprint(value);lastControlsFingerprint=lastSavedFingerprint;lastSaveAt=performance.now();saveMessage='Saved on this Mac';
+   }
    else{saveMessage='Practice saved';await refreshMetadata();}
   }catch(failure){if(explicit||key===meta.recordingId)report(failure);saveMessage='Practice could not be saved.';}
   finally{saving=false;update();if(saveAgain&&meta.recordingId===key)scheduleSave();}
@@ -160,7 +166,9 @@
   finally{downloadBusy=false;update();}
  }
  for(const kind of ['source','piano','backing','both'])$('download-'+kind).onclick=()=>void downloadAudio(kind);
- async function refreshMetadata(){
+ async function refreshMetadata({fresh=false}={}){
+  // A pending read may predate a preference or session change.
+  if(fresh&&metadataBusy)await metadataWait;
   if(stopped)return;
   if(metadataBusy){metadataAgain=true;const outcome=await metadataWait;if(outcome==='stale'&&!stopped)return refreshMetadata();return;}
   metadataBusy=true;const serial=++metadataSerial;let notifyMetadata,outcome='error';metadataWait=new Promise(resolve=>{notifyMetadata=resolve;});
@@ -177,15 +185,21 @@
   }catch(failure){if(active)report(failure);}
   finally{metadataBusy=false;metadataWait=null;notifyMetadata(outcome);if(metadataAgain){metadataAgain=false;setTimeout(()=>void refreshMetadata(),120);}}
  }
- async function chooseMode(mode){
-  const intent=++actionEpoch;error='';
+ async function chooseMode(mode,{prepared=false}={}){
+  const intent=++actionEpoch,revision=sourceRevision;error='';
   if(modeBusy){queuedMode=mode;return;}
   if(!hasSong())return;
+  if(mode!=='original'&&!prepared&&pianoSpeedSetting.pending){
+   const saved=await pianoSpeedSetting.pending;
+   if(!saved||intent!==actionEpoch||revision!==sourceRevision)return;
+  }
   if(meta.sourceRevision!==sourceRevision)await refreshMetadata();
   if(intent!==actionEpoch||meta.sourceRevision!==sourceRevision)return;
   const key=meta.recordingId,pair=meta.pianoJobId;
+  // Keep the current pair playable. Only a new choice from Original upgrades it.
+  const upgrade=!prepared&&meta.pianoCanUpgrade===true;
   if(mode==='original')pendingMode=null;
-  if(mode!=='original'&&!pair){
+  if(mode!=='original'&&(!pair||upgrade)){
    const task=window.BlazeMacStems.snapshot();
    if(task.status==='running'){
     if(pendingMode?.recordingId===key){pendingMode.mode=mode;update();return;}
@@ -318,7 +332,12 @@
   text($('status'),error||(state.messageState==='error'?state.message:'')||message);attr($('status'),'data-error',String(!!error||state.messageState==='error'));
   drawWave();paintPlayback();renderChords();renderSessions();if(player.paused){cancelAnimationFrame(playFrame);playFrame=0;}else animatePlayback();
   const trigger=JSON.stringify([sourceRevision,task.status,task.jobId,state.analysisBusy,state.practiceGuide?.analysis_id,state.practiceGuide?.analysis_stage,state.practiceGuide?.rhythm_status]);if(trigger!==lastMetaTrigger){lastMetaTrigger=trigger;void refreshMetadata();}
-  if(pendingMode&&meta.pianoJobId===pendingMode.jobId&&meta.recordingId===pendingMode.recordingId&&!modeBusy&&!state.pending){const desired=pendingMode.mode;pendingMode=null;void chooseMode(desired);}
+  // A quick separation can reach Practice before the stem poll registers
+  // the new tracks. Keep the requested mode until the player can select it.
+  if(pendingMode?.jobId&&meta.pianoJobId===pendingMode.jobId&&meta.recordingId===pendingMode.recordingId&&
+     !modeBusy&&!state.pending&&task.sessions?.some(row=>row.jobId===pendingMode.jobId)){
+   const desired=pendingMode.mode;pendingMode=null;void chooseMode(desired,{prepared:true});
+  }
   if(pendingMode&&['failed','cancelled'].includes(task.status)&&task.jobId===pendingMode.jobId){error=task.error||'Piano preparation was cancelled.';pendingMode=null;}
   const value=settings(),controls=fingerprint(value);if(meta.current?.id&&!restoring&&meta.sourceRevision===sourceRevision){if(lastControlsFingerprint&&controls!==lastControlsFingerprint){lastControlsFingerprint=controls;scheduleSave();}if(!player.paused&&performance.now()-lastSaveAt>8000&&!saving)scheduleSave(300,false);}
  }
@@ -349,6 +368,6 @@
  keepPitch();showPractice();timer=setTimeout(poll,1000);
  for(const [id,label]of [['tab-studio','Practice'],['now-studio','Practise']]){const node=document.getElementById(id);if(node)node.textContent=label;}
  window.BlazeMac.navigate('studio');
- window.BlazeMacPractice={showPractice,refresh:refreshMetadata,snapshot:()=>({visible:active&&!host.hidden,mode:actualMode(),guideMode,requestedMode:pendingMode?.mode||null,transpose:transposeValue,audioPitch:audioPitchValue,pitchBusy,downloadBusy,recordingId:meta.recordingId,sessionId:meta.current?.id||null,pianoJobId:meta.pianoJobId,preparing:window.BlazeMacStems?.snapshot().status==='running',loopStart:a,loopEnd:b,loopEnabled:!!(state.loop&&a!==null&&b!==null),rate:player.playbackRate,pitchPreserved:player.preservesPitch,position:Number(player.currentTime)||0,savedSessions:meta.sessions?.length||0,saving,error})};
+ window.BlazeMacPractice={showPractice,refresh:refreshMetadata,snapshot:()=>({visible:active&&!host.hidden,mode:actualMode(),guideMode,requestedMode:pendingMode?.mode||null,transpose:transposeValue,audioPitch:audioPitchValue,pitchBusy,downloadBusy,recordingId:meta.recordingId,sessionId:meta.current?.id||null,pianoJobId:meta.pianoJobId,pianoNeedsUpgrade:meta.pianoNeedsUpgrade===true,preparing:window.BlazeMacStems?.snapshot().status==='running',loopStart:a,loopEnd:b,loopEnabled:!!(state.loop&&a!==null&&b!==null),rate:player.playbackRate,pitchPreserved:player.preservesPitch,position:Number(player.currentTime)||0,savedSessions:meta.sessions?.length||0,saving,error})};
  window.addEventListener('pagehide',()=>{stopped=true;clearTimeout(timer);clearTimeout(saveTimer);cancelAnimationFrame(playFrame);cancelAnimationFrame(updateFrame);document.removeEventListener('visibilitychange',visibilityChanged);reducedMotion.removeEventListener('change',motionChanged);systemAppearance.removeEventListener('change',refreshPalette);appearanceObserver.disconnect();for(const view of chordViews)view.animation?.cancel();cancelRestore();resize.disconnect();observer.disconnect();document.removeEventListener('pointerdown',dismissSaved);root.removeEventListener('keydown',escapeSaved);document.removeEventListener('pointerdown',dismissDownload);root.removeEventListener('keydown',escapeDownload);for(const event of mediaEvents)player.removeEventListener(event,requestUpdate);player.removeEventListener('timeupdate',timeUpdated);player.removeEventListener('pause',saveOnPause);player.removeEventListener('seeked',saveOnPause);window.removeEventListener('blaze-mac-media-changed',requestUpdate);window.removeEventListener('blaze-mac-practice-state-changed',requestUpdate);window.removeEventListener('blaze-mac-analysis-changed',requestUpdate);},{once:true});
 })();

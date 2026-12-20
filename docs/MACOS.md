@@ -28,6 +28,14 @@ remains available separately.
    the sound. Use **Download WAV** for a recording, a single stem or a ZIP
    containing two separate WAV files. You can choose the export pitch.
 
+For faster piano preparation, open **Settings → Advanced settings → Piano
+separation** and choose **Fast**. It uses the same model with less overlap.
+Transitions can sound different. **Best quality** is the default.
+
+Changing this setting leaves a running separation alone. To redo a Fast
+result, select **Best quality**, return to **Original**, then choose **Piano**
+or **Backing**. Blaze reuses an existing Best quality pair in either mode.
+
 Under **Advanced settings → Rhythm processor**, CPU is recommended for the
 beat model. Core ML remains available. This setting applies to the next new
 analysis and leaves saved results, chord recognition and separation settings intact.

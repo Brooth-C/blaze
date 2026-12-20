@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import http.client
 import importlib.util
+import os
 import tempfile
 import threading
 import time
@@ -456,6 +457,64 @@ class DesktopDiscoveryTests(unittest.TestCase):
         self.assertLessEqual(sum(p.stat().st_size for p in self.service.cache_directory.iterdir()), 10)
         self.assertEqual(len(list(self.service.cache_directory.iterdir())), 2)
 
+    def test_mac_replay_preserves_media_times_and_lru_across_restart(self):
+        self.service.verify_playback = True
+        cache = self.service.cache_directory
+        item = self.service._public(recording())
+        paths = []
+        for index in range(6):
+            video = VIDEO if index == 0 else str(index).zfill(11)
+            path = cache / f'verified-v1-{video}-audio.m4a'
+            path.write_bytes(b'fixture')
+            os.utime(path, (100 + index, 100 + index))
+            paths.append(path)
+        original = paths[0].stat()
+        with patch.object(self.service, '_command', side_effect=AssertionError('Unexpected download')):
+            self.assertEqual(self.wait(self.service.prepare({'item': item}))['status'], 'ready')
+        self.assertEqual(paths[0].stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(paths[0].stat().st_ctime_ns, original.st_ctime_ns)
+        self.service.close()
+        self.service = d.Discovery(self.root, self.root / 'bin', '/usr/bin/ffmpeg', verify_playback=True)
+        self.service.pinned = paths[1]
+        newer = self.service._public(recording(OTHER))
+
+        def download(_job, _arguments, **options):
+            path = options['workspace'] / 'selected.m4a'
+            path.write_bytes(b'new recording')
+            # A remote Last-Modified date can precede every cached file.
+            os.utime(path, (1, 1))
+            return (OTHER + '\n').encode()
+
+        with patch.object(self.service, '_command', side_effect=download):
+            response = self.service.prepare({'item': newer})
+            self.assertEqual(self.wait(response)['status'], 'ready')
+        selected, _ = self.service.select(response['requestId'])
+        self.assertEqual(set(cache.iterdir()), (set(paths) - {paths[2]}) | {selected})
+
+    def test_mac_replay_ignores_corrupt_or_unwritable_eviction_index(self):
+        cache = self.service.cache_directory
+        path = cache / f'verified-v1-{VIDEO}-audio.m4a'
+        path.write_bytes(b'original')
+        other = self.root / 'outside.m4a'
+        other.write_bytes(b'untouched')
+        index = self.service.playback_order_path
+        for damaged in ('corrupt', 'unwritable'):
+            self.service.close()
+            index.unlink(missing_ok=True)
+            if damaged == 'corrupt':
+                index.write_bytes(b'../../outside.m4a\n' * 100)
+            else:
+                index.mkdir()
+            self.service = d.Discovery(self.root, self.root / 'bin', '/usr/bin/ffmpeg', verify_playback=True)
+            item = self.service._public(recording())
+            request = self.service.prepare({'item': item})
+            self.assertEqual(self.wait(request)['status'], 'ready')
+            self.assertEqual(self.service.select(request['requestId'])[0], path)
+            self.assertEqual(other.read_bytes(), b'untouched')
+            self.assertEqual(list(index.parent.glob('playback-order.*.tmp')), [])
+            if index.is_file():
+                self.assertNotIn(VIDEO, index.read_text())
+
     def test_images_require_opaque_known_id_and_redirect_allowlist(self):
         self.assertRaises(ValueError, self.service.image, 'https://127.0.0.1/internal')
         redirect = d.ImageRedirects()
@@ -619,6 +678,63 @@ class DesktopDiscoveryHTTPTests(unittest.TestCase):
         status, _, raw = self.request('/api/discovery-select', {'requestId': identity, 'sourceRevision': 1})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)['sourceRevision'], 2)
+
+    def test_mac_replay_reuses_piano_and_chords_only_for_unchanged_media(self):
+        from music_studio.stem_jobs import StemJobs
+
+        def separate(source, folder, **_kwargs):
+            tracks = {stem: folder / (stem + '.wav') for stem in ('piano', 'accompaniment')}
+            for path in tracks.values():
+                path.write_bytes(b'a' * 64)
+            return tracks
+
+        def play():
+            status, _, raw = self.request('/api/discovery-prepare', {'item': self.public, 'mode': 'audio'})
+            self.assertEqual(status, 200)
+            request = json.loads(raw)
+            self.assertTrue(self.service.jobs[request['requestId']]['done'].wait(2))
+            self.assertEqual(self.request('/api/discovery-select', request)[0], 200)
+
+        def practice():
+            status, _, raw = self.request('/api/practice')
+            self.assertEqual(status, 200)
+            return json.loads(raw)
+
+        self.studio.presentation = 'mac'
+        self.service.verify_playback = True
+        separator = MagicMock()
+        separator.return_value.separate.side_effect = separate
+        self.studio.stems = StemJobs(self.studio, separator_factory=separator)
+        path = self.service.cache_directory / f'verified-v1-{VIDEO}-audio.m4a'
+        path.write_bytes(b'original')
+        os.utime(path, (100, 100))
+        with patch.object(self.service, '_command', side_effect=AssertionError('Unexpected download')):
+            play()
+            key = self.studio.source_identity(path)
+            self.studio.remember_analysis(key, {'analysis_id': 'a' * 64, 'chords': [{'chord': 'C:maj'}]})
+            self.studio.stems.start('piano')
+            self.studio.stems.worker.join(5)
+            first = practice()
+            self.assertTrue(first['pianoJobId'])
+            self.assertIsNotNone(first['guide'])
+            self.assertEqual(self.request('/api/practice-save', {'sourceRevision': 1, 'mode': 'piano'})[0], 200)
+            play()
+            replay = practice()
+            self.assertEqual(replay['sourceRevision'], 2)
+            for field in ('recordingId', 'pianoJobId', 'guide'):
+                self.assertEqual(replay[field], first[field])
+            self.assertEqual(replay['current']['settings']['mode'], 'piano')
+            self.assertEqual(self.studio.state['result']['analysis_id'], 'a' * 64)
+            separator.return_value.separate.assert_called_once()
+            # Same ID, same byte count, different file. Do not reuse the old pair.
+            replacement = self.root / 'replacement.m4a'
+            replacement.write_bytes(b'modified')
+            replacement.replace(path)
+            play()
+            changed = practice()
+            self.assertNotEqual(changed['recordingId'], replay['recordingId'])
+            for field in ('pianoJobId', 'guide', 'current'):
+                self.assertIsNone(changed[field])
 
     def test_selection_uses_single_media_trusted_kind_revision_mime_and_range(self):
         identity = self.ready()

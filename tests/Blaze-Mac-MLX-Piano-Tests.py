@@ -19,6 +19,13 @@ from music_studio.mlx_piano import MlxPianoSeparator
 
 
 class MlxTests(unittest.TestCase):
+    def test_missing_gpu_memory_keeps_the_small_mac_batch_limit(self):
+        from music_studio.mlx_piano_model import _metal_batch_tokens
+        for info in ({}, {'memory_size': 0}, {'memory_size': 8 * 1024**3}, {'total_memory': 8 * 1024**3}):
+            self.assertEqual(_metal_batch_tokens(info), 32768)
+        for key in ('memory_size', 'total_memory'):
+            self.assertEqual(_metal_batch_tokens({key: 16 * 1024**3}), 0)
+
     @unittest.skipUnless(importlib.util.find_spec('mlx'), 'MLX numeric reference required')
     def test_grouped_bands_preserve_independent_encoder_and_stereo_masks(self):
         import mlx.core as mx

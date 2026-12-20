@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
 import music_studio.server as module
+from music_studio.stem_jobs import StemJobs
 root=Path(sys.argv[1]);source=root/'Practice song.wav';rate=24000
 samples=np.arange(rate*30)/rate
 audio=(np.sin(samples*2*math.pi*330)*6000).astype('<i2')
@@ -19,6 +20,13 @@ with wave.open(str(source),'wb') as out:
     out.setparams((1,2,rate,0,'NONE','not compressed'));out.writeframes(audio.tobytes())
 studio=module.Studio(root/'state',shutil.which('ffmpeg') or 'ffmpeg',source)
 studio.presentation='mac'
+class Separation:
+    def __init__(self,*_):pass
+    def separate(self,source,output_dir,progress,cancel_event):
+        while not (root/'finish-piano').exists():
+            if cancel_event.wait(.02):return {}
+        return {name:shutil.copyfile(source,output_dir/(name+'.wav')) for name in ('piano','accompaniment')}
+studio.stems=StemJobs(studio,separator_factory=Separation)
 module.ModelBundle=lambda *_:SimpleNamespace(structured=False,metadata={'sha256':'controlled'},manifest={'frontend':{'sha256':'controlled-frontend'}})
 class Recognition:
     def __init__(self,*_):self.cancelled=threading.Event()
@@ -75,13 +83,18 @@ async function preview(){
  assert.equal((await api('/api/state')).result.rhythm_status,'pending');
 }
 (async()=>{try{
- const base=await start();browser=await chromium.launch({args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
+ const base=await start();browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM||undefined,args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
  page=await browser.newPage({viewport:{width:1440,height:900}});
  const errors=[];page.on('pageerror',error=>errors.push(error.stack));
  await page.goto(base);await page.waitForFunction(()=>window.BlazeMacPractice?.snapshot().visible&&window.BlazeMacStudio.snapshot().waveformReady);
  assert.equal(new URL(page.url()).origin,base);assert.match(await page.title(),/Blaze/);
  // Exercise the same settings dialog under both native navigation destinations.
  const processor=page.getByRole('combobox',{name:'Rhythm processor'});
+ const speed=page.getByRole('combobox',{name:'Piano separation'});
+ const setSpeed=async value=>{
+  await speed.selectOption(value);
+  await page.waitForFunction(()=>!document.getElementById('piano-speed').disabled);
+ };
  const openProcessor=async section=>{
   assert.equal(await page.evaluate(()=>window.BlazeMac.snapshot().section),section);
   if(section==='explore')await page.evaluate(()=>window.BlazeMac.action('settings'));
@@ -89,9 +102,16 @@ async function preview(){
   const advanced=page.locator('#settings-dialog details').filter({has:page.locator('#model')});
   if(!await advanced.evaluate(element=>element.open))await advanced.locator('summary').click();
   await processor.waitFor({state:'visible'});
+  await speed.waitFor({state:'visible'});
  };
  await page.evaluate(()=>window.BlazeMac.navigate('explore'));
  await openProcessor('explore');
+ assert.equal(await speed.inputValue(),'quality');
+ assert.match(await page.locator('#piano-speed-help').textContent(),/transitions may sound different/);
+ await page.route('**/api/piano-speed',route=>route.fulfill({status:503,json:{error:'Unavailable'}}),{times:1});
+ await setSpeed('fast');
+ assert.equal(await speed.inputValue(),'quality');
+ assert.match(await page.locator('#piano-speed-message').textContent(),/Could not save/);
  assert.equal(await processor.inputValue(),'cpu');
  await page.route('**/api/rhythm-backend',route=>route.fulfill({status:503,json:{error:'Unavailable'}}),{times:1});
  await processor.selectOption('coreml');
@@ -111,14 +131,18 @@ async function preview(){
  await page.evaluate(()=>{window.delayedPoll=refresh();});
  await fetched;
  await processor.selectOption('coreml');
+ await setSpeed('fast');
  await page.waitForFunction(()=>!document.getElementById('rhythm-backend').disabled);
  releasePoll();await page.evaluate(()=>window.delayedPoll);
  assert.equal(await processor.inputValue(),'coreml','An old state request reverted a newer preference');
+ assert.equal(await speed.inputValue(),'fast','An old state request reverted the new speed');
+ assert.equal((await api('/api/state')).pianoSpeed,'fast');
  assert.equal((await api('/api/state')).rhythmBackend,'coreml');
  await page.reload();
  await page.waitForFunction(()=>window.BlazeMacPractice?.snapshot().visible&&window.BlazeMacStudio.snapshot().waveformReady);
  await openProcessor('studio');
  assert.equal(await processor.inputValue(),'coreml');
+ assert.equal(await speed.inputValue(),'fast');
  await page.locator('#close-settings').click();
  // With playback paused, progress must wake up on the state transition and
  // must disappear on cancellation even when no preview has arrived.
@@ -248,7 +272,66 @@ async function preview(){
  await assert.rejects(api('/api/analyze',{model:'powerful',sourceRevision:revision}),/recording changed/);
  assert.equal((await api('/api/state')).busy,false);
  assert.equal(fs.readFileSync(path.join(data,'analysis.count'),'utf8'),count);
- assert.equal(errors.length,0,errors.join('\n'));console.log('PASS: rhythm processor selection, rollback and persistence, early chords, background rhythm, piano phrasing/detected, preparation cues, looping, live controls, final refinement, cancellation and source guards.');
+ // A preference change during a job must not restart separation or hide its tracks.
+ const waitForMode=mode=>page.waitForFunction(mode=>{
+  const practice=window.BlazeMacPractice.snapshot();
+  return practice.mode===mode&&!practice.preparing&&!window.BlazeMacStudio.viewState().pending&&
+   document.getElementById('practice-'+mode).getAttribute('aria-busy')==='false';
+ },mode);
+ const listen=async mode=>{await page.locator('#practice-'+mode).click();await waitForMode(mode);};
+ await page.locator('#practice-piano').click();
+ await page.waitForFunction(()=>window.BlazeMacPractice.snapshot().preparing);
+ await openProcessor('studio');await setSpeed('quality');
+ await page.locator('#close-settings').click();
+ fs.writeFileSync(path.join(data,'finish-piano'),'ready');
+ await waitForMode('piano');
+ const speeds=async()=> (await api('/api/stems')).sessions.map(row=>row.pianoSpeed);
+ assert.deepEqual(await speeds(),['fast']);
+ assert.equal(await page.locator('#practice-download-both').isEnabled(),true);
+ await listen('backing');
+ assert.deepEqual(await speeds(),['fast'],'Changing tracks restarted a playable pair');
+ // A save in flight before the preference change must not roll back the
+ // decision to reuse the existing pair once the server responds.
+ let deliverPractice,practiceSaved;
+ const holdPractice=new Promise(resolve=>{deliverPractice=resolve;});
+ const storedPractice=new Promise(resolve=>{practiceSaved=resolve;});
+ await page.route('**/api/practice-save',async route=>{
+  const response=await route.fetch();
+  practiceSaved();await holdPractice;
+  await route.fulfill({response});
+ },{times:1});
+ await page.locator('#practice-save').evaluate(button=>button.click());
+ await storedPractice;
+ await openProcessor('studio');
+ await setSpeed('fast');
+ deliverPractice();
+ await page.waitForFunction(()=>!window.BlazeMacPractice.snapshot().saving);
+ assert.equal(await page.evaluate(()=>window.BlazeMacPractice.snapshot().pianoNeedsUpgrade),false);
+ await setSpeed('quality');
+ assert.equal(await page.evaluate(()=>window.BlazeMacPractice.snapshot().pianoNeedsUpgrade),true);
+ assert.match(await page.locator('#piano-speed-message').textContent(),/Original, then Piano/);
+ await page.locator('#close-settings').click();
+ await waitForMode('backing');
+ await listen('original');
+ // Let Practice see the completed pair one poll before the player sees
+ // the track list. It must keep the original click through this gap.
+ let staleStemPoll=false;
+ await page.route('**/api/stems-start',async route=>{
+  const response=await route.fetch();
+  const started=await response.json();
+  await page.route('**/api/stems',async poll=>{
+   staleStemPoll=true;await poll.fulfill({json:started});
+  },{times:1});
+  await route.fulfill({response});
+ },{times:1});
+ await listen('piano');
+ assert(staleStemPoll,'The delayed track listing was not exercised');
+ assert.deepEqual(await speeds(),['quality','fast'],'Returning to Original did not allow a higher-quality separation');
+ await openProcessor('studio');await setSpeed('fast');
+ await page.locator('#close-settings').click();
+ await listen('original');await listen('backing');
+ assert.deepEqual(await speeds(),['quality','fast'],'Fast mode did not reuse the existing high-quality pair');
+ assert.equal(errors.length,0,errors.join('\n'));console.log('PASS: piano speed and rhythm settings, rollback and persistence, pair reuse and upgrade, early chords, background rhythm, piano phrasing/detected, preparation cues, looping, live controls, final refinement, cancellation and source guards.');
 }catch(error){console.error(error.stack);if(stderr)console.error(stderr);process.exitCode=1;}
 finally{
  await browser?.close();if(server){const child=server;await new Promise(resolve=>{child.once('exit',resolve);child.kill('SIGTERM');});}

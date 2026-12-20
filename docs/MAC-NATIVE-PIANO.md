@@ -27,9 +27,19 @@ SHA256 `13a02c35968a6d8cd56ea4384f706b976cfa3d952b5e48ef3d502e6061ae1697`.
 It shares the existing pinned front end and twelve transformer blocks. The
 app does not load all 53 heads or include the 1.37 GB training checkpoint.
 Fourteen graph stages execute sequentially, releasing their sessions rather
-than retaining all runtime arenas on the ONNX CPU path. The normal 20-second context and 50% overlap
-are preserved. The existing bounded streaming/cancellation/output cleanup and
+than retaining all runtime arenas on the ONNX CPU path. **Best quality** keeps
+the existing 20-second windows with 50% overlap. The existing bounded streaming/cancellation/output cleanup and
 background-job ownership contracts remain in use.
+
+**Fast** keeps the same FP32 model and 20-second input size. It places the
+fewest windows that cover the recording with at least two seconds of overlap.
+The first and last windows share any extra padding. A 150-second recording
+uses nine windows in Fast and sixteen in Best quality. Completely silent
+windows can skip inference on Metal in either mode. These counts describe the
+work scheduled, so the percentage difference does not predict elapsed time.
+Changing the context around an audio sample can change the estimate, especially
+at joins. Both WAVs keep the original duration and add back to the input
+within floating-point rounding.
 
 The MLX/Metal execution path is the default for piano isolation on Apple
 Silicon. It uses the same full FP32 Mega53 piano head and shared trunk. Its
@@ -240,7 +250,12 @@ python tools/benchmark_macos_stems.py --source <recording> --models <stem_models
 python tools/benchmark_macos_stems.py --source <recording> --models <stem_models> \
   --output build/piano-native-mlx --mode piano --backend mlx \
   --reference build/piano-native-cpu/benchmark.json
+python tools/benchmark_macos_stems.py --source <recording> --models <stem_models> \
+  --output build/piano-fast-mlx --mode piano --backend mlx --piano-speed fast
 ```
+
+Compare the two MLX runs on the same file for time and memory. A numerical
+CPU reference must use the same speed setting as the run it checks.
 
 Reports include chip/OS/RAM, source hash, audio duration, complete decode-to-WAV
 time, time/audio ratio, cumulative process high-water RSS and swap snapshots.

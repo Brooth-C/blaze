@@ -97,6 +97,13 @@ def _normalize_attention(kernel, x, gamma):
                   output_shapes=[x.shape], output_dtypes=[x.dtype])[0]
 
 
+def _metal_batch_tokens(info):
+    # An incomplete device report should not opt an 8 GB Mac into a
+    # whole-batch QKV projection larger than 600 MiB.
+    memory = info.get('memory_size') or info.get('total_memory') or 0
+    return 32768 if memory <= 8 * 1024**3 else 0
+
+
 def _batch_width(sequences, context, budget):
     """Balance independent sequences without splitting any attention context."""
     if not budget or sequences * context <= budget:
@@ -201,11 +208,8 @@ class PianoModel:
         if require_gpu and not mx.metal.is_available():
             raise ValueError('A Metal GPU is required for the MLX piano backend.')
         self.stream = mx.new_stream(mx.gpu if require_gpu else mx.cpu)
-        memory = mx.device_info(mx.gpu).get('memory_size', 0) if require_gpu else 0
         # Batch independent sequences, never their attention/context dimension.
-        # Avoid >600 MiB QKV buffers competing with macOS/chord inference on
-        # 8 GB Macs. Larger devices retain the original whole-batch execution.
-        self.batch_tokens = 32768 if 0 < memory <= 8*1024**3 else 0
+        self.batch_tokens = _metal_batch_tokens(mx.device_info(mx.gpu)) if require_gpu else 0
         # Cached free buffers are bounded; this is not a hard process-RSS cap.
         self.old_cache_limit = mx.set_cache_limit(256*1024**2)
         try:
