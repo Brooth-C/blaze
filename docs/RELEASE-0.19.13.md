@@ -5,7 +5,7 @@
 - Choose **Settings → Advanced settings → Piano separation → Fast** to prepare piano and backing with fewer passes. A 2½-minute song uses nine windows instead of sixteen. The time saved depends on your Mac and the recording.
 - Fast keeps the same piano model and precision. Less overlap can change the sound at transitions. **Best quality** remains the default.
 - To redo a Fast separation, switch to Best quality, return to **Original**, then select **Piano** or **Backing**. You can keep playing and exporting the existing tracks while the new pair is being prepared.
-- Saved practices load faster in larger libraries. Chord analysis reuses filter calculations, and background rhythm analysis uses less memory on the CPU.
+- Saved practices load faster in larger libraries. Background rhythm analysis uses less memory on the CPU.
 
 ## YouTube in Explore
 
