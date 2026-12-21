@@ -31,36 +31,58 @@ function updatePlayback(){window.BlazeDesktop?.updatePlayer();$('previous').setA
 function applyResult(value){result=value;if(globalThis.BlazePracticeEngine)window.dispatchEvent(new Event('blaze-mac-analysis-changed'));flowMap=BlazeFlow.build(result,result?.rhythm_correction);flowGroup=-1;populateRhythm();current=indexAt(media.currentTime);$('empty-wave').hidden=!!result||!!sourceName;$('key').textContent=(result?.key||'—');$('bpm').textContent=result?.rhythm_correction?.mode==='grid'?result.rhythm_correction.bpm+' (manual)':(result?.tempo_bpm?String(result.tempo_bpm):'—');$('duration').textContent=time(result?.duration||media.duration);$('edit').disabled=!result||result.analysis_stage==='chords';$('export-json').disabled=!result;$('export-csv').disabled=!result;$('model-info').textContent=result?`${result.model.name} · ${result.analysis_seconds}s analysis · N: no chord · results and corrections saved locally`:'Ready for local music analysis.';cards();wave();diagram();timeline();songDetails();paintFlow();}
 const macPresentation=document.documentElement.dataset.presentation==='mac';
 const statePollDelay=()=>macPresentation?(document.hidden?5000:busy?500:2000):750;
-let displayedRevision, savedRhythmBackend, rhythmSave, lastRhythmSavePoll=0;
-function syncRhythmBackend(backend,ticket){
-    if(!macPresentation||rhythmSave||ticket<=lastRhythmSavePoll)return;
-    if(backend!=='coreml'&&backend!=='cpu')return;
-    if(savedRhythmBackend===backend)return;
-    savedRhythmBackend=backend;
-    $('rhythm-backend').value=backend;
-    $('rhythm-backend-setting').hidden=false;
-}
-if(macPresentation){
-    const processor=$('rhythm-backend'),message=$('rhythm-backend-message');
-    processor.onchange=()=>{
-        if(rhythmSave)return;
-        processor.disabled=true;
+let displayedRevision;
+function macPreference(id,{field,parameter,success,error}){
+    if(!macPresentation)return;
+    const select=$(id),message=$(id+'-message');
+    const choices=new Set(Array.from(select.options,option=>option.value));
+    let saved,pending,lastSavePoll=0;
+    select.onchange=()=>{
+        if(pending)return;
+        select.disabled=true;
         message.hidden=false;
         message.textContent='Saving…';
-        rhythmSave=api('/api/rhythm-backend',{backend:processor.value}).then(saved=>{
-            savedRhythmBackend=saved.rhythmBackend;
-            message.textContent='Applies to the next new analysis.';
+        pending=api('/api/'+id,{[parameter]:select.value}).then(async response=>{
+            if(!choices.has(response[field]))throw Error('Invalid preference.');
+            saved=response[field];
+            message.textContent=await success();
+            return true;
         }).catch(()=>{
-            message.textContent='Could not save the rhythm processor. Try again.';
+            message.textContent=error;
+            return false;
         }).finally(()=>{
             // Ignore state requests started before this save completed.
-            lastRhythmSavePoll=statePollSerial;
-            processor.value=savedRhythmBackend;
-            processor.disabled=false;
-            rhythmSave=null;
+            lastSavePoll=statePollSerial;
+            select.value=saved;
+            select.disabled=false;
+            pending=null;
         });
     };
+    return {
+        get pending(){return pending;},
+        sync(state,ticket){
+            const value=state[field];
+            if(pending||ticket<=lastSavePoll||saved===value||!choices.has(value))return;
+            saved=select.value=value;
+            $(id+'-setting').hidden=false;
+        }
+    };
 }
+const rhythmProcessor=macPreference('rhythm-backend',{
+    field:'rhythmBackend',parameter:'backend',
+    success:()=>'Applies to the next new analysis.',
+    error:'Could not save the rhythm processor. Try again.'
+});
+const pianoSpeedSetting=macPreference('piano-speed',{
+    field:'pianoSpeed',parameter:'speed',
+    success:async()=>{
+        await window.BlazeMacPractice?.refresh({fresh:true});
+        return window.BlazeMacPractice?.snapshot().pianoNeedsUpgrade
+            ?'Choose Original, then Piano or Backing to prepare this song again.'
+            :'Applies to the next separation.';
+    },
+    error:'Could not save piano separation speed. Try again.'
+});
 async function refresh(afterAnalysis){
     const ticket=++statePollSerial;
     clearTimeout(studioTimer);
@@ -86,7 +108,8 @@ async function refresh(afterAnalysis){
             state.result=result;
         }
         displayedRevision=state.analysisRevision;
-        syncRhythmBackend(state.rhythmBackend,ticket);
+        rhythmProcessor?.sync(state,ticket);
+        pianoSpeedSetting?.sync(state,ticket);
         const busyChanged=busy!==state.busy,previousResult=result;
         if(firstStudioState){firstStudioState=false;if(state.name)showSection('studio');}busy=state.busy;analysisTask=state.analysisTask||null;$('status').textContent=state.progress;$('cancel').hidden=!busy;$('analyze').disabled=busy||analysisRequested||!state.name;$('import').disabled=analysisBlocksSelection()||importing;if(state.name!==sourceName||(state.name&&state.sourceRevision!==sourceRevision)){sourceRevision=state.sourceRevision;sourceName=state.name;if(!state.result&&result)applyResult(null);$('empty-wave').hidden=!!sourceName;$('error').hidden=true;$('filename').textContent=sourceName||'Your music, on your device';media.pause();if(sourceName)media.src='/media?token='+encodeURIComponent(token)+'&revision='+mediaSession+'-'+(++mediaRevision)+(Number.isSafeInteger(state.sourceRevision)?'&sourceRevision='+state.sourceRevision:'');else media.removeAttribute('src');media.classList.toggle('audio-only',state.mediaKind?state.mediaKind!=='video':state.discoveryItem?state.discoveryItem.kind!=='video':!/\.(mp4|webm|mkv|mov|m4v)$/i.test(sourceName));media.controls=!media.classList.contains('audio-only');media.load();loopStart=loopEnd=null;updateLoop();$('preview-title').textContent=media.classList.contains('audio-only')?'Audio':'Video Preview';$('audio-preview').hidden=!media.classList.contains('audio-only');$('audio-preview').textContent='♫ Local audio · '+sourceName;window.BlazeDesktop?.mediaChanged(state);}const identity=state.resultUnchanged?lastResultId:state.result?JSON.stringify([state.result.analysis_id,state.result.analysis_seconds,state.result.analysis_stage,state.result.rhythm_status,state.result.chords.filter(e=>e.edited),state.result.rhythm_correction]):'';if(identity!==lastResultId){lastResultId=identity;applyResult(state.result);}if(!state.name)media.classList.add('audio-only');if(state.error)failure(Error(state.error));
         // Starting or cancelling before a preview can leave the result unchanged.
@@ -115,7 +138,7 @@ $('analyze').onclick=async()=>{
     $('analyze').disabled=true;
     try{
         $('error').hidden=true;
-        if(rhythmSave)await rhythmSave;
+        if(rhythmProcessor?.pending)await rhythmProcessor.pending;
         if(revision!==sourceRevision)return;
         await api('/api/analyze',macPresentation?{model,sourceRevision:revision}:{model});
         await refresh();
@@ -392,7 +415,33 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
             image.onerror=()=>{image.remove();target.classList.add('no-art');};target.append(image);target.classList.remove('no-art');
         }else{target.innerHTML=icon('library');target.classList.add('no-art');}
     };
-    function playerError(error){$('playback-status').hidden=false;setText('playback-message',errorText(error));$('prepare-cancel').hidden=false;$('prepare-cancel').textContent='Dismiss';$('now-error').hidden=false;setText('now-error',errorText(error));}
+    function clearPlaybackError(){
+        if(preparing)return;
+        $('open-youtube')?.remove();
+        $('playback-status').hidden=true;$('now-error').hidden=true;
+    }
+    function playerError(error){
+        $('open-youtube')?.remove();
+        $('playback-status').hidden=false;setText('playback-message',errorText(error));
+        $('prepare-cancel').hidden=false;$('prepare-cancel').textContent='Dismiss';
+        $('now-error').hidden=false;setText('now-error',errorText(error));
+    }
+    function offerYouTube(requestId){
+        const button=document.createElement('button');
+        button.id='open-youtube';button.textContent='Open in YouTube';
+        button.onclick=async event=>{
+            if(!event.isTrusted||button.disabled||!button.isConnected)return;
+            button.disabled=true;
+            try{
+                await api('/api/discovery-open-youtube',{requestId});
+                if(button.isConnected)clearPlaybackError();
+            }catch(error){if(button.isConnected)playerError(error);}
+        };
+        // Keep the action visible even when the compact Now Playing panel is full.
+        if($('now-dialog').open)document.body.append($('playback-status'));
+        $('now-error').hidden=true;
+        $('prepare-cancel').before(button);
+    }
     function updatePlayer(){
         const hasMedia=!!sourceName;
         $('mini-player').hidden=!hasMedia;document.body.classList.toggle('has-player',hasMedia);
@@ -412,6 +461,7 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
         window.BlazeMac?.playerChanged();
     }
     function mediaChanged(state){
+        clearPlaybackError();
         selectedItem=validItem(state.discoveryItem)?state.discoveryItem:null;if(!selectedItem)playbackQueue=[];nowScrubbing=false;$('now-error').hidden=true;playedSeconds=0;recorded=false;lastPlayTick=performance.now();lastMediaPosition=media.currentTime;listeningActive=false;
         setArt($('mini-art'),selectedItem);setArt($('now-artwork'),selectedItem);
         mediaFormatChanged();
@@ -447,14 +497,17 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
     function downloadItem(item){if(!validItem(item)||!item.url)return;closeNow();showSection('downloads');$('download-urls').value=item.url;$('download-mode').value=item.kind==='video'?'video':'audio';$('download-mode').onchange();$('download-urls').focus();$('download-error').hidden=true;}
     $('now-download').onclick=()=>downloadItem(selectedItem);
     function cancelPage(){pendingPageKey='';clearTimeout(pageTimer);if(pageRequest)api('/api/discovery-cancel',{requestId:pageRequest}).catch(()=>{});pageRequest='';}
-    function cancelPrepare(){++prepareGeneration;if(prepareRequest)api('/api/discovery-cancel',{requestId:prepareRequest}).catch(()=>{});prepareRequest='';preparing=false;$('playback-status').hidden=true;}
+    function cancelPrepare(){++prepareGeneration;if(prepareRequest)api('/api/discovery-cancel',{requestId:prepareRequest}).catch(()=>{});prepareRequest='';preparing=false;clearPlaybackError();}
     $('prepare-cancel').onclick=cancelPrepare;
     async function prepareItem(item,openStudio=false,keepQueue=false){
         if(!validItem(item)||collection(item))return;
         if(!keepQueue)playbackQueue=nextItems.filter(entry=>!collection(entry));
         cancelPrepare();const generation=++prepareGeneration;preparing=true;if($('now-dialog').open)$('now-dialog').append($('playback-status'));$('playback-status').hidden=false;$('prepare-cancel').hidden=false;$('prepare-cancel').textContent='Cancel';setText('playback-message','Preparing '+item.title+'…');
         try{
-            const answer=await api('/api/discovery-prepare',{item,mode:item.kind==='video'?'video':'audio'});
+            // Direct practice only needs audio. Normal playback still requests
+            // video, and entering Practice from the player keeps that video.
+            const mode=item.kind==='video'&&!(macPresentation&&openStudio)?'video':'audio';
+            const answer=await api('/api/discovery-prepare',{item,mode});
             if(generation!==prepareGeneration){if(answer.requestId)api('/api/discovery-cancel',{requestId:answer.requestId}).catch(()=>{});return;}
             prepareRequest=answer.requestId;
             for(;;){
@@ -462,7 +515,11 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
                 const state=await api('/api/discovery?id='+encodeURIComponent(answer.requestId));
                 if(generation!==prepareGeneration)return;
                 if(state.status==='ready')break;
-                if(state.status==='failed'||state.status==='cancelled')throw Error(state.error||'Playback preparation did not finish. Try another item.');
+                if(state.status==='failed'||state.status==='cancelled'){
+                    playerError(Error(state.error||'Playback preparation did not finish. Try another item.'));
+                    if(macPresentation&&state.status==='failed'&&state.openYouTube===true)offerYouTube(answer.requestId);
+                    return;
+                }
                 if(state.progress)setText('playback-message',typeof state.progress==='string'?state.progress:'Preparing '+item.title+'…');
                 await new Promise(resolve=>setTimeout(resolve,350));
             }
@@ -514,10 +571,15 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
         if(searchResult)rowSignatures.set(card,JSON.stringify(item));
         return card;
     }
+    const sameSearch=action=>action.action==='search'&&renderedPageAction?.action==='search'&&
+        renderedPageAction.query===action.query&&renderedPageAction.filter===action.filter;
+    function clearResults(){
+        $('explore-results').replaceChildren();
+        nextItems=[];renderedPageKey='';renderedPageState=null;renderedPageAction=null;
+    }
     function renderPage(state,action){
         const target=$('explore-results'),items=(state.items||[]).filter(validItem);nextItems=items;
-        const reuse=macPresentation&&action.action==='search'&&renderedPageAction?.action==='search'&&renderedPageAction.query===action.query&&renderedPageAction.filter===action.filter;
-        const retained=reuse?target.querySelector('.discovery-list'):null;
+        const retained=macPresentation&&sameSearch(action)?target.querySelector('.discovery-list'):null;
         if(!retained)target.replaceChildren();
         $('explore-results').setAttribute('aria-busy','false');
         if(!items.length){target.replaceChildren();emptyState(target,'Nothing here yet',action.action==='search'?'Try a different search or choose another filter.':'Recommendations are unavailable right now. Try a search above.');return;}
@@ -574,7 +636,14 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
         const failed=error=>{
             if(generation!==pageGeneration)return;
             pendingPageKey='';pageRequest='';$('explore-results').setAttribute('aria-busy','false');$('explore-results').inert=false;
-            const more=$('explore-more');if(more){more.disabled=false;more.textContent='More results';}
+            if(macPresentation){
+                // Only an unsuccessful "More results" still has matching rows.
+                if(more&&sameSearch(action)&&action.limit>renderedPageAction.limit){
+                    more.disabled=false;more.textContent='Try again';
+                }else{
+                    clearResults();
+                }
+            }
             setText('explore-status',errorText(error));$('explore-retry').hidden=false;
         };
         try{
@@ -605,13 +674,29 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
         const query=$('explore-search').value.trim();
         const key=searchKey(query?{action:'search',query,filter:searchFilter,limit:16}:{action:'recommend',lane:'music',limit:24});
         if(macPresentation&&(pendingPageKey===key||scheduledSearchKey===key))return;
-        clearTimeout(searchTimer);scheduledSearchKey='';++pageGeneration;cancelPage();if(macPresentation){$('explore-results').inert=query.length>=2&&renderedPageAction?.query!==query;$('explore-results').setAttribute('aria-busy',String(query.length>=2));}const cached=macPresentation&&query?searchPages.get(searchKey({action:'search',query,filter:searchFilter,limit:16})):null;if(cached&&cached.expires>performance.now())submitSearch();else if(query.length>=2||!query){scheduledSearchKey=key;searchTimer=setTimeout(()=>{scheduledSearchKey='';submitSearch();},macPresentation?180:350);}else{setText('explore-status','Keep typing, or press Enter to search.');$('explore-results').setAttribute('aria-busy','false');$('explore-results').inert=false;}};
+        clearTimeout(searchTimer);scheduledSearchKey='';++pageGeneration;cancelPage();
+        if(macPresentation){
+            $('explore-retry').hidden=true;
+            $('explore-results').inert=query.length>=2&&renderedPageAction?.query!==query;
+            $('explore-results').setAttribute('aria-busy',String(query.length>=2));
+        }
+        const cached=macPresentation&&query?searchPages.get(key):null;
+        if(cached&&cached.expires>performance.now())submitSearch();
+        else if(query.length>=2||!query){
+            scheduledSearchKey=key;
+            searchTimer=setTimeout(()=>{scheduledSearchKey='';submitSearch();},macPresentation?180:350);
+        }else{
+            if(macPresentation)clearResults();
+            setText('explore-status','Keep typing, or press Enter to search.');
+            $('explore-results').setAttribute('aria-busy','false');$('explore-results').inert=false;
+        }
+    };
     for(const button of document.querySelectorAll('[data-discovery-filter]'))button.onclick=()=>{
         searchFilter=button.dataset.discoveryFilter;for(const other of document.querySelectorAll('[data-discovery-filter]')){other.classList.toggle('selected',other===button);other.setAttribute('aria-pressed',String(other===button));}if($('explore-search').value.trim())submitSearch();
     };
     $('explore-home').onclick=()=>{$('explore-search').value='';submitSearch();};$('explore-retry').onclick=()=>loadPage(pageAction);
     $('explore-reset').onclick=async()=>{try{await api('/api/discovery-reset',{});searchPages.clear();renderedPageKey='';setText('app-announcement','Listening history reset. Recommendations will start fresh.');recorded=true;if(!$('explore-search').value.trim())loadPage({action:'recommend',lane:'music',limit:24});}catch(error){setText('explore-status',errorText(error));}};
-    media.addEventListener('playing',()=>{$('now-error').hidden=true;if(!preparing)$('playback-status').hidden=true;listeningActive=true;lastPlayTick=performance.now();lastMediaPosition=media.currentTime;});
+    media.addEventListener('playing',()=>{clearPlaybackError();listeningActive=true;lastPlayTick=performance.now();lastMediaPosition=media.currentTime;});
     for(const event of ['pause','waiting','seeking','ended','loadstart'])media.addEventListener(event,()=>{listeningActive=false;lastPlayTick=performance.now();lastMediaPosition=media.currentTime;});
     media.addEventListener('seeked',()=>{listeningActive=!media.paused&&media.readyState>=3;lastPlayTick=performance.now();lastMediaPosition=media.currentTime;});
     const historyTimer=setInterval(()=>{
@@ -620,10 +705,10 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
     },1000);
     window.addEventListener('pagehide',()=>{clearTimeout(searchTimer);cancelPage();if(preparing)cancelPrepare();clearInterval(historyTimer);});
     window.BlazeDesktop={
-        clearPlaybackError:()=>{if(!preparing){$('playback-status').hidden=true;$('now-error').hidden=true;}},
+        clearPlaybackError,
         mediaFormatChanged,
         selectSection:name=>{if(['explore','downloads','library','studio'].includes(name))showSection(name);},activeSection:()=>section,
-        sectionChanged:name=>{section=name;if(name==='explore'&&!$('explore-results').children.length)loadPage(pageAction);},
+        sectionChanged:name=>{section=name;if(!macPresentation&&name==='explore'&&!$('explore-results').children.length)loadPage(pageAction);},
         mediaChanged,updatePlayer,cancelPreparation:cancelPrepare,playbackError:playerError,openPlayer:openNow,closePlayer:closeNow
     };
     // The native Mac adapter calls the same allowlisted navigation contract.

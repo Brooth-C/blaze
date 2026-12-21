@@ -77,12 +77,15 @@ class Studio:
         # The macOS 26 full-worker benchmark found Beat This substantially
         # faster on CPU. Leave the chord and separation providers independent.
         self.rhythm_backend = 'cpu'
+        self.piano_speed = 'quality'
         try:
             saved = json.loads(self.appearance_path.read_text(encoding='utf-8'))
             if isinstance(saved, dict) and saved.get('appearance') in ('system', 'light', 'dark'):
                 self.appearance = saved['appearance']
             if isinstance(saved, dict) and saved.get('rhythmBackend') in ('cpu', 'coreml'):
                 self.rhythm_backend = saved['rhythmBackend']
+            if isinstance(saved, dict) and saved.get('pianoSpeed') == 'fast':
+                self.piano_speed = 'fast'
         except (OSError, ValueError, TypeError):
             pass
 
@@ -104,6 +107,7 @@ class Studio:
             if self.presentation == 'mac':
                 state['analysisRevision'] = self.analysis_revision
                 state['rhythmBackend'] = self.rhythm_backend
+                state['pianoSpeed'] = self.piano_speed
                 # Progress heartbeats only need job metadata. Always return the
                 # full result to new clients and after selection, edits or refinement.
                 if known_analysis == str(self.analysis_revision) and state['result'] is not None:
@@ -167,19 +171,27 @@ class Studio:
         if appearance not in ('system', 'light', 'dark'):
             raise ValueError('Choose System, Light, or Dark appearance.')
         with self.lock:
-            self._save_preferences(appearance, self.rhythm_backend)
+            self._save_preferences(appearance, self.rhythm_backend, self.piano_speed)
 
     def set_rhythm_backend(self, backend):
         if self.presentation != 'mac' or backend not in ('coreml', 'cpu'):
             raise ValueError('Choose a supported Mac rhythm processor.')
         with self.lock:
-            self._save_preferences(self.appearance, backend)
+            self._save_preferences(self.appearance, backend, self.piano_speed)
 
-    def _save_preferences(self, appearance, rhythm_backend):
+    def set_piano_speed(self, speed):
+        if self.presentation != 'mac' or speed not in ('quality', 'fast'):
+            raise ValueError('Choose a supported piano separation speed.')
+        with self.lock:
+            self._save_preferences(self.appearance, self.rhythm_backend, speed)
+
+    def _save_preferences(self, appearance, rhythm_backend, piano_speed):
         temporary = self.appearance_path.with_suffix('.tmp')
         preferences = {'appearance': appearance}
         if self.presentation == 'mac' or rhythm_backend == 'coreml':
             preferences['rhythmBackend'] = rhythm_backend
+        if piano_speed == 'fast':
+            preferences['pianoSpeed'] = piano_speed
         try:
             temporary.write_text(json.dumps(preferences), encoding='utf-8')
             temporary.replace(self.appearance_path)
@@ -188,6 +200,7 @@ class Studio:
             raise
         self.appearance = appearance
         self.rhythm_backend = rhythm_backend
+        self.piano_speed = piano_speed
 
     def analyze(self, selected):
         if selected not in ('major_minor', 'extended', 'refined', 'powerful'):
@@ -853,6 +866,11 @@ def create_server(studio, port=0):
                             selection_revision = studio.source_revision
                         self.json({'name': item['title'], 'item': item, 'mediaKind': media_kind(source),
                                    'sourceRevision': selection_revision})
+                    elif path == '/api/discovery-open-youtube' and studio.presentation == 'mac':
+                        if set(body) != {'requestId'} or not isinstance(body['requestId'], str):
+                            raise ValueError('Choose a playback request.')
+                        manager.open_youtube(body['requestId'])
+                        self.json({'ok': True})
                     elif path == '/api/discovery-cancel':
                         manager.cancel(body.get('requestId'))
                         self.json({'ok': True})
@@ -864,6 +882,11 @@ def create_server(studio, port=0):
                         self.json({'ok': True})
                     else:
                         self.json({'error': 'Not found.'}, 404)
+                    return
+                if path == '/api/piano-speed' and studio.presentation == 'mac':
+                    speed = body.get('speed')
+                    studio.set_piano_speed(speed)
+                    self.json({'pianoSpeed': speed})
                     return
                 if path == '/api/rhythm-backend' and studio.presentation == 'mac':
                     backend = body.get('backend')

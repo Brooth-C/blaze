@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import http.client
 import importlib.util
+import os
 import tempfile
 import threading
 import time
@@ -208,6 +209,98 @@ class DesktopDiscoveryTests(unittest.TestCase):
         self.assertEqual(again['items'][0]['id'], first['items'][0]['id'])
         self.assertEqual(provider.call_count, 1)
 
+    def test_mac_search_uses_alternate_catalogue_only_when_appropriate(self):
+        self.service.verify_playback = True
+        query = {'action': 'search', 'query': 'piano & keys', 'limit': 16}
+        with patch.object(self.service, '_query', side_effect=[
+                d.SearchUnavailable('unavailable'), [recording(kind='video')]]) as provider:
+            result = self.wait(self.service.request(query))
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual([call.args[1] for call in provider.call_args_list], [
+            'ytsearch16:piano & keys', 'https://music.youtube.com/search?q=piano+%26+keys#videos'])
+        with patch.object(self.service, '_query', side_effect=[[], [recording()]]) as provider:
+            result = self.wait(self.service.request(dict(query, filter='songs')))
+        self.assertEqual(result['items'][0]['id'], VIDEO)
+        self.assertEqual([call.args[1] for call in provider.call_args_list], [
+            'https://music.youtube.com/search?q=piano+%26+keys#songs', 'ytsearch16:piano & keys'])
+
+    def test_mac_playing_another_song_does_not_cancel_typed_search(self):
+        self.service.verify_playback = True
+        playing = self.service._public(recording())
+        def search(*_args):
+            self.service.listened({'item': playing, 'seconds': 20})
+            return [recording(OTHER)]
+        with patch.object(self.service, '_query', side_effect=search):
+            result = self.wait(self.service.request({'action': 'search', 'query': 'my next song'}))
+        self.assertEqual(result['status'], 'ready')
+        self.assertEqual(result['items'][0]['id'], OTHER)
+
+    def test_mac_single_links_are_canonical_and_never_open_other_results(self):
+        self.service.verify_playback = True
+        expected = f'https://www.youtube.com/watch?v={VIDEO}'
+        for link in (f'https://youtu.be/{VIDEO}?si=abc', expected+'&list=ABC',
+                     f'https://music.youtube.com/watch?v={VIDEO}', f'https://m.youtube.com/shorts/{VIDEO}'):
+            self.assertEqual(d._youtube_link(link), VIDEO)
+        for link in ('https://evil.test/watch?v='+VIDEO, 'https://youtu.be.evil.test/'+VIDEO,
+                     'https://user@youtu.be/'+VIDEO, 'ytsearch1:query'):
+            self.assertIsNone(d._youtube_link(link))
+        self.assertRaises(ValueError, d._youtube_link, expected+'&v='+OTHER)
+        query = {'action': 'search', 'query': 'https://youtu.be/'+VIDEO+'?si=tracking'}
+        opener = MagicMock()
+        response = opener.open.return_value.__enter__.return_value
+        response.headers.get_content_type.return_value = 'application/json'
+        response.read.return_value = json.dumps({'type': 'video', 'title': 'The selected video',
+                                                'author_name': 'Creator', 'url': 'https://example.com/'}).encode()
+        with patch.object(d, 'build_opener', return_value=opener), patch.object(
+                self.service, '_command', side_effect=AssertionError('A link preview cannot extract streams')):
+            selected = self.wait(self.service.request(query))['items']
+        self.assertEqual(opener.open.call_args.args[0], 'https://www.youtube.com/oembed?' +
+                         d.urlencode({'url': expected, 'format': 'json'}))
+        self.assertEqual([(row['id'], row['url']) for row in selected], [(VIDEO, expected)])
+        self.assertIsNone(d.NoRedirects().redirect_request(None, None, 302, '', {}, 'https://example.org'))
+
+    def test_mac_denials_are_actionable_redacted_and_not_retried(self):
+        self.service.verify_playback = True
+        for message, reason in [(b'Tunnel connection failed: 403 Forbidden', 'proxy'),
+                                (b'HTTP Error 429', 'limiting'), (b'Sign in to confirm', 'sign-in'),
+                                (b'CERTIFICATE_VERIFY_FAILED', 'certificate'),
+                                (b'Requested format is not available', 'format')]:
+            with self.subTest(reason=reason):
+                error = d._provider_error(message + b' https://example.org/?token=secret')
+                with patch.object(self.service, '_command', side_effect=error) as provider:
+                    result = self.wait(self.service.request({'action': 'search', 'query': 'test'}))
+                self.assertEqual(provider.call_count, 1)
+                self.assertEqual(result['status'], 'failed')
+                self.assertIn(reason, result['error'])
+                self.assertNotIn('secret', str(result))
+
+    def test_mac_cancel_during_search_prevents_fallback(self):
+        self.service.verify_playback = True
+        def cancelled(job, *_args):
+            job['cancel'].set()
+            raise d.SearchUnavailable('temporary failure')
+        with patch.object(self.service, '_query', side_effect=cancelled) as provider:
+            result = self.wait(self.service.request({'action': 'search', 'query': 'test'}))
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertEqual(provider.call_count, 1)
+
+    def test_mac_audio_can_convert_non_aac_and_survive_fragment_cleanup(self):
+        self.service.verify_playback = True
+        item = self.service._public(recording())
+        def convert(_job, args, **options):
+            self.assertTrue(args[args.index('--format') + 1].endswith('/bestaudio/best'))
+            self.assertEqual(args[args.index('--audio-format') + 1], 'm4a')
+            (options['workspace'] / 'selected.m4a').write_bytes(b'converted fixture')
+            return (VIDEO + '\n').encode()
+        with patch.object(self.service, '_command', side_effect=convert):
+            response = self.wait(self.service.prepare({'item': item}))
+        self.assertEqual(response['status'], 'ready')
+        partial, merged, directory = MagicMock(), MagicMock(), MagicMock()
+        partial.stat.side_effect = FileNotFoundError
+        merged.stat.return_value.st_size = 42
+        directory.iterdir.return_value = [partial, merged]
+        self.assertEqual(d._workspace_size(directory), 42)
+
     def test_mac_status_wait_wakes_on_completion_and_cancel(self):
         self.service.verify_playback = True
         release = threading.Event()
@@ -364,6 +457,64 @@ class DesktopDiscoveryTests(unittest.TestCase):
         self.assertLessEqual(sum(p.stat().st_size for p in self.service.cache_directory.iterdir()), 10)
         self.assertEqual(len(list(self.service.cache_directory.iterdir())), 2)
 
+    def test_mac_replay_preserves_media_times_and_lru_across_restart(self):
+        self.service.verify_playback = True
+        cache = self.service.cache_directory
+        item = self.service._public(recording())
+        paths = []
+        for index in range(6):
+            video = VIDEO if index == 0 else str(index).zfill(11)
+            path = cache / f'verified-v1-{video}-audio.m4a'
+            path.write_bytes(b'fixture')
+            os.utime(path, (100 + index, 100 + index))
+            paths.append(path)
+        original = paths[0].stat()
+        with patch.object(self.service, '_command', side_effect=AssertionError('Unexpected download')):
+            self.assertEqual(self.wait(self.service.prepare({'item': item}))['status'], 'ready')
+        self.assertEqual(paths[0].stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(paths[0].stat().st_ctime_ns, original.st_ctime_ns)
+        self.service.close()
+        self.service = d.Discovery(self.root, self.root / 'bin', '/usr/bin/ffmpeg', verify_playback=True)
+        self.service.pinned = paths[1]
+        newer = self.service._public(recording(OTHER))
+
+        def download(_job, _arguments, **options):
+            path = options['workspace'] / 'selected.m4a'
+            path.write_bytes(b'new recording')
+            # A remote Last-Modified date can precede every cached file.
+            os.utime(path, (1, 1))
+            return (OTHER + '\n').encode()
+
+        with patch.object(self.service, '_command', side_effect=download):
+            response = self.service.prepare({'item': newer})
+            self.assertEqual(self.wait(response)['status'], 'ready')
+        selected, _ = self.service.select(response['requestId'])
+        self.assertEqual(set(cache.iterdir()), (set(paths) - {paths[2]}) | {selected})
+
+    def test_mac_replay_ignores_corrupt_or_unwritable_eviction_index(self):
+        cache = self.service.cache_directory
+        path = cache / f'verified-v1-{VIDEO}-audio.m4a'
+        path.write_bytes(b'original')
+        other = self.root / 'outside.m4a'
+        other.write_bytes(b'untouched')
+        index = self.service.playback_order_path
+        for damaged in ('corrupt', 'unwritable'):
+            self.service.close()
+            index.unlink(missing_ok=True)
+            if damaged == 'corrupt':
+                index.write_bytes(b'../../outside.m4a\n' * 100)
+            else:
+                index.mkdir()
+            self.service = d.Discovery(self.root, self.root / 'bin', '/usr/bin/ffmpeg', verify_playback=True)
+            item = self.service._public(recording())
+            request = self.service.prepare({'item': item})
+            self.assertEqual(self.wait(request)['status'], 'ready')
+            self.assertEqual(self.service.select(request['requestId'])[0], path)
+            self.assertEqual(other.read_bytes(), b'untouched')
+            self.assertEqual(list(index.parent.glob('playback-order.*.tmp')), [])
+            if index.is_file():
+                self.assertNotIn(VIDEO, index.read_text())
+
     def test_images_require_opaque_known_id_and_redirect_allowlist(self):
         self.assertRaises(ValueError, self.service.image, 'https://127.0.0.1/internal')
         redirect = d.ImageRedirects()
@@ -494,6 +645,27 @@ class DesktopDiscoveryHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('/api/discovery-history')[0], 200)
         self.assertEqual(self.request('/api/discovery', {'action': 'search', 'query': 'x'}, token=False)[0], 403)
 
+    def test_only_explicit_mac_action_opens_latest_denied_recording(self):
+        self.studio.presentation = 'mac'
+        self.service.verify_playback = True
+        route = '/api/discovery-open-youtube'
+        with patch.object(self.service, '_command', side_effect=d._provider_error(b'Sign in to continue')), \
+                patch.object(d.sys, 'platform', 'darwin'), patch.object(d.subprocess, 'run') as launch:
+            request = self.service.prepare({'item': self.public})
+            identity = request['requestId']
+            self.assertTrue(self.service.jobs[identity]['done'].wait(2))
+            self.assertTrue(self.service.status(identity)['openYouTube'])
+            self.assertEqual(self.request(route, request, token=False)[0], 403)
+            self.assertEqual(self.request(route, dict(request, url='https://example.org'))[0], 400)
+            self.assertEqual(self.request(route, {'requestId': 'unknown'})[0], 400)
+            launch.assert_not_called()
+            self.assertEqual(self.request(route, request)[0], 200)
+            self.assertEqual(launch.call_args.args[0], ['/usr/bin/open', self.item['url']])
+            newer = self.service.prepare({'item': self.public})
+            self.assertTrue(self.service.jobs[newer['requestId']]['done'].wait(2))
+            self.assertEqual(self.request(route, request)[0], 400)
+            self.assertEqual(launch.call_count, 1)
+
     def test_mac_late_selection_cannot_replace_a_new_recording(self):
         self.studio.presentation = 'mac'
         identity = self.ready()
@@ -501,11 +673,68 @@ class DesktopDiscoveryHTTPTests(unittest.TestCase):
         original.write_bytes(b'user chose a different recording')
         self.studio.select_source(original, original.name)
         self.assertEqual(self.request('/api/discovery-select', {'requestId': identity, 'sourceRevision': 0})[0], 400)
-        self.assertEqual(self.studio.source, original)
+        self.assertEqual(self.studio.source, original.resolve())
         self.assertEqual(self.studio.name, 'New import.wav')
         status, _, raw = self.request('/api/discovery-select', {'requestId': identity, 'sourceRevision': 1})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)['sourceRevision'], 2)
+
+    def test_mac_replay_reuses_piano_and_chords_only_for_unchanged_media(self):
+        from music_studio.stem_jobs import StemJobs
+
+        def separate(source, folder, **_kwargs):
+            tracks = {stem: folder / (stem + '.wav') for stem in ('piano', 'accompaniment')}
+            for path in tracks.values():
+                path.write_bytes(b'a' * 64)
+            return tracks
+
+        def play():
+            status, _, raw = self.request('/api/discovery-prepare', {'item': self.public, 'mode': 'audio'})
+            self.assertEqual(status, 200)
+            request = json.loads(raw)
+            self.assertTrue(self.service.jobs[request['requestId']]['done'].wait(2))
+            self.assertEqual(self.request('/api/discovery-select', request)[0], 200)
+
+        def practice():
+            status, _, raw = self.request('/api/practice')
+            self.assertEqual(status, 200)
+            return json.loads(raw)
+
+        self.studio.presentation = 'mac'
+        self.service.verify_playback = True
+        separator = MagicMock()
+        separator.return_value.separate.side_effect = separate
+        self.studio.stems = StemJobs(self.studio, separator_factory=separator)
+        path = self.service.cache_directory / f'verified-v1-{VIDEO}-audio.m4a'
+        path.write_bytes(b'original')
+        os.utime(path, (100, 100))
+        with patch.object(self.service, '_command', side_effect=AssertionError('Unexpected download')):
+            play()
+            key = self.studio.source_identity(path)
+            self.studio.remember_analysis(key, {'analysis_id': 'a' * 64, 'chords': [{'chord': 'C:maj'}]})
+            self.studio.stems.start('piano')
+            self.studio.stems.worker.join(5)
+            first = practice()
+            self.assertTrue(first['pianoJobId'])
+            self.assertIsNotNone(first['guide'])
+            self.assertEqual(self.request('/api/practice-save', {'sourceRevision': 1, 'mode': 'piano'})[0], 200)
+            play()
+            replay = practice()
+            self.assertEqual(replay['sourceRevision'], 2)
+            for field in ('recordingId', 'pianoJobId', 'guide'):
+                self.assertEqual(replay[field], first[field])
+            self.assertEqual(replay['current']['settings']['mode'], 'piano')
+            self.assertEqual(self.studio.state['result']['analysis_id'], 'a' * 64)
+            separator.return_value.separate.assert_called_once()
+            # Same ID, same byte count, different file. Do not reuse the old pair.
+            replacement = self.root / 'replacement.m4a'
+            replacement.write_bytes(b'modified')
+            replacement.replace(path)
+            play()
+            changed = practice()
+            self.assertNotEqual(changed['recordingId'], replay['recordingId'])
+            for field in ('pianoJobId', 'guide', 'current'):
+                self.assertIsNone(changed[field])
 
     def test_selection_uses_single_media_trusted_kind_revision_mime_and_range(self):
         identity = self.ready()

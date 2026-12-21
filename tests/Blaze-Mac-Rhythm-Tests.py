@@ -18,6 +18,28 @@ from music_studio.stem_runtime import StemRuntime
 
 
 class RhythmSessions(unittest.TestCase):
+    def test_only_mac_cpu_disables_memory_patterns(self):
+        default = ort.SessionOptions()
+        for platform, backend in (('darwin', 'cpu'), ('darwin', 'coreml'),
+                                  ('linux', 'cpu'), ('win32', 'cpu')):
+            with self.subTest(platform=platform, backend=backend), patch('music_studio.rhythm.sys', platform=platform):
+                detector = RhythmDetector.__new__(RhythmDetector)
+                detector.runtime = Mock(backend=backend)
+                detector.network = None
+                detector.manifest = {'network': {'sha256': 'a' * 64}}
+                detector._asset = Mock(return_value=b'verified graph')
+                detector._predict(np.zeros((1500, 128), dtype=np.float32))
+                call = detector.runtime.session.call_args
+                options = call.args[1]
+                mac_cpu = platform == 'darwin' and backend == 'cpu'
+                self.assertEqual(options.enable_mem_pattern, False if mac_cpu else default.enable_mem_pattern)
+                self.assertEqual(options.enable_cpu_mem_arena, default.enable_cpu_mem_arena)
+                self.assertEqual(call.kwargs['free_dimensions'], {'frames': 1500} if backend == 'coreml' else None)
+                if backend == 'cpu':
+                    detector._predict(np.zeros((201, 128), dtype=np.float32))
+                    detector.runtime.session.assert_called_once()
+                detector.close()
+
     def test_downbeats_snap_to_earlier_tie_and_exclude_end_of_song(self):
         detector = RhythmDetector.__new__(RhythmDetector)
         detector.audio = Mock(audible=True)
@@ -80,6 +102,28 @@ class RhythmSessions(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('BLAZE_RHYTHM_MODEL_DIR'), 'Set BLAZE_RHYTHM_MODEL_DIR for actual checkpoint parity.')
 class RealRhythmModel(unittest.TestCase):
+    def test_mac_cpu_repeated_windows_preserve_both_logits(self):
+        directory = Path(os.environ['BLAZE_RHYTHM_MODEL_DIR'])
+        detector = RhythmDetector(directory, backend='cpu')
+        self.addCleanup(detector.close)
+        rng = np.random.default_rng(194)
+        windows = [rng.uniform(0, 7, (frames, 128)).astype(np.float32) for frames in (201, 201, 600)]
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        reference = ort.InferenceSession(detector._asset('network'), sess_options=options,
+                                         providers=['CPUExecutionProvider'])
+        expected = [reference.run(None, {'spect': chunk[None]}) for chunk in windows]
+        del reference
+        with patch('music_studio.rhythm.sys', platform='darwin'):
+            for chunk, wanted in zip(windows, expected):
+                actual = detector._predict(chunk)
+                self.assertEqual(len(actual), 2)
+                for value, original in zip(actual, wanted, strict=True):
+                    self.assertEqual(value.shape, original.shape)
+                    self.assertEqual(value.dtype, original.dtype)
+                    self.assertEqual(value.tobytes(), original.tobytes())
+
     def test_exact_frame_sessions_match_dynamic_cpu_checkpoint(self):
         directory = Path(os.environ['BLAZE_RHYTHM_MODEL_DIR'])
         manifest = json.loads((directory/'rhythm_manifest.json').read_text())

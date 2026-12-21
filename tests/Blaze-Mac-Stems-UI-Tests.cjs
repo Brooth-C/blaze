@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix='blaze-stems-ui-') as directory:
     class UIWorker:
         # The download uses the real authenticated server and filesystem. Only
         # separation job state is controlled by the browser fixture below.
-        files={}
+        sessions={}
         def snapshot(self):return {'status':'idle','stems':[]}
         def selected_job(self):return ''
         def selected_stem(self):return ''
@@ -96,16 +96,15 @@ async function layout(page){
             const response=await page.request.post(base+'/api/import',{headers:{'X-Blaze-Token':token,'X-File-Name':selected.stem==='piano'?'Piano.wav':'Vocals.wav'},data:wav});
             assert(response.ok());actions.push('select');await route.fulfill({json:{ok:true}});
         });
-        // Isolate retained engine controls; default production layout has its own live suite.
-        await page.route('**/mac-logic-live.js', route => route.fulfill({contentType:'text/javascript',body:''}));
-        await page.route('**/mac-logic-preview.js', route => route.fulfill({contentType:'text/javascript',body:''}));
         await page.goto(base);
-        await page.waitForFunction(()=>window.BlazeMacStems&&sourceName==='A local recording.wav');
+        await page.waitForFunction(()=>window.BlazeMacStems&&window.BlazeMacPractice?.snapshot().visible&&sourceName==='A local recording.wav');
         token=await page.locator('meta[name=blaze-token]').getAttribute('content');
         const audio=await page.request.get(base+'/media?token='+encodeURIComponent(token));assert(audio.ok());wav=await audio.body();
         await page.evaluate(()=>{window.testMedia=document.getElementById('media');window.BlazeMac.installNativeChrome({sidebar:true,search:true});});
-        await page.locator('#split-stems').waitFor({state:'visible'});
-        await page.locator('#split-stems').click();
+        // Practice only shows Details while a task is running or failed.
+        const openSheet=()=>page.evaluate(()=>window.BlazeMacStems.open());
+        const details=page.locator('#practice-preparation-details');
+        await openSheet();
         await page.locator('#stems-start').click();
         await page.waitForFunction(()=>!document.getElementById('stems-dialog').open);
         assert.equal(await page.evaluate(()=>busy),false,'Background stems blocked chord analysis');
@@ -118,13 +117,13 @@ async function layout(page){
         await layout(page);await shot(page,'running');
         await page.locator('#stems-close').click();
         assert.equal(job.status,'running','Closing the sheet cancelled the job');
-        await page.locator('#split-stems').click();
+        await details.click();
         await page.locator('#stems-cancel').click();
         await page.waitForFunction(()=>window.BlazeMacStems.snapshot().status==='cancelled');
         assert.deepEqual(actions,['start','cancel']);
         await page.locator('#stems-start').click();
         await page.waitForFunction(()=>window.BlazeMacStems.snapshot().status==='done');
-        await page.locator('#split-stems').click();
+        await openSheet();
         await page.locator('.stem-result').first().waitFor();
         assert.equal(await page.locator('.stem-result').count(),9);
         await Promise.all([page.waitForResponse(response=>response.url().endsWith('/api/stems-folder')&&response.status()===200),page.locator('#stems-folder').click()]);assert(folderOpened);
@@ -148,23 +147,23 @@ async function layout(page){
         await page.waitForFunction(()=>!document.getElementById('stems-dialog').open&&sourceName==='Vocals.wav');
         assert(await page.locator('#media').evaluate(el=>el===window.testMedia),'Opening a stem created a second player');
         assert.equal(await page.locator('#studio-panel').isVisible(),true);
-        await page.locator('#daw-play').click();
+        await page.locator('#practice-play').click();
         await page.waitForFunction(()=>{const m=document.getElementById('media');return !m.paused&&m.currentTime>.1;});
         assert.deepEqual(actions,['start','cancel','start','select']);
-        await page.locator('#daw-play').click();
+        await page.locator('#practice-play').click();
         await page.setViewportSize({width:569,height:548});
         await page.emulateMedia({reducedMotion:'reduce',colorScheme:'dark'});
         await page.evaluate(async()=>{applyAppearance('dark');await window.BlazeMacStems.open();});
         await layout(page);await shot(page,'complete-dark');
         await page.keyboard.press('Escape');
         // The dialog closes before its queued close event restores focus.
-        await page.waitForFunction(()=>!document.getElementById('stems-dialog').open&&document.activeElement.id==='split-stems');
+        await page.waitForFunction(()=>!document.getElementById('stems-dialog').open&&document.activeElement.id==='practice-piano');
         assert.equal(await page.locator('#stems-dialog').evaluate(el=>el.open),false);
-        assert.equal(await page.evaluate(()=>document.activeElement.id),'split-stems','Closing the sheet lost keyboard focus');
-        await page.locator('#split-stems').click();
+        assert.equal(await page.evaluate(()=>document.activeElement.id),'practice-piano','Closing the sheet lost keyboard focus');
+        await openSheet();
         await page.locator('#stems-piano').click();
         await page.waitForFunction(()=>window.BlazeMacStems.snapshot().mode==='piano'&&window.BlazeMacStems.snapshot().status==='done');
-        await page.locator('#split-stems').click();
+        await openSheet();
         await page.getByRole('button',{name:'Open Piano in Studio',exact:true}).waitFor();
         assert.equal(await page.locator('.stem-result').count(),2);
         await layout(page);await shot(page,'piano');
@@ -175,10 +174,10 @@ async function layout(page){
         await page.getByRole('button',{name:'Open Piano in Studio',exact:true}).click();
         await page.waitForFunction(()=>sourceName==='Piano.wav'&&!document.getElementById('stems-dialog').open);
         assert(await page.locator('#media').evaluate(el=>el===window.testMedia));
-        await page.locator('#split-stems').click();
+        await openSheet();
         await page.locator('#stems-five').click();
         await page.waitForFunction(()=>window.BlazeMacStems.snapshot().mode==='five'&&window.BlazeMacStems.snapshot().status==='done');
-        await page.locator('#split-stems').click();
+        await openSheet();
         // Completion refreshes the source before rendering the result rows.
         await page.getByRole('button',{name:'Open Vocals in Studio',exact:true}).waitFor();
         assert.equal(await page.locator('.stem-result').count(),5);
@@ -198,11 +197,13 @@ async function layout(page){
         assert.equal(await page.locator('#stems-error').innerText(),job.error);
         await page.locator('#stems-close').click();
         await page.evaluate(()=>window.BlazeMac.navigate('studio'));
-        assert.match(await page.locator('#split-stems').innerText(),/Separation failed/);
-        await page.locator('#split-stems').click();
+        await details.click();
+        assert.equal(await page.locator('#stems-error').innerText(),job.error);
         await page.locator('#stems-five').click();
-        await page.waitForFunction(()=>window.BlazeMacStems.snapshot().status==='done'&&document.getElementById('split-stems').textContent==='Split Stems');
-        assert.equal(await page.locator('#split-stems').innerText(),'Split Stems','Retry retained a stale failure label');
+        await page.waitForFunction(()=>window.BlazeMacStems.snapshot().status==='done');
+        await details.waitFor({state:'hidden'});
+        await page.evaluate(()=>window.BlazeMac.navigate('explore'));
+        assert.equal(await page.locator('#stems-task').innerText(),'Stems ready','Retry retained a stale failure label');
         assert.deepEqual(errors,[]);
         console.log('Mac stem sheet and retained renderer PASS: start/progress, close and reopen without cancellation, explicit cancel/retry, nine instrument outputs, five-stem alternative, scrolling all tracks with persistent actions, token-bound WAV export, folder action, same-player Studio handoff and real WAV playback, compact sheet geometry. Controlled separation worker; no model quality or native AppKit claim.');
     }catch(error){if(stderr.trim())console.error(stderr);if(page)await shot(page,'failure').catch(()=>{});throw error;}

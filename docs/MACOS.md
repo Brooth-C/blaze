@@ -28,14 +28,27 @@ remains available separately.
    the sound. Use **Download WAV** for a recording, a single stem or a ZIP
    containing two separate WAV files. You can choose the export pitch.
 
+For faster piano preparation, open **Settings → Advanced settings → Piano
+separation** and choose **Fast**. It uses the same model with less overlap.
+Transitions can sound different. **Best quality** is the default.
+
+Changing this setting leaves a running separation alone. To redo a Fast
+result, select **Best quality**, return to **Original**, then choose **Piano**
+or **Backing**. Blaze reuses an existing Best quality pair in either mode.
+
 Under **Advanced settings → Rhythm processor**, CPU is recommended for the
 beat model. Core ML remains available. This setting applies to the next new
 analysis and leaves saved results, chord recognition and separation settings intact.
 
-Explore sends search terms to the provider and uses listening history stored on
-your Mac for recommendations. Online sites can require authentication or reject
-downloads. Separation estimates the piano already present in a recording and
-can leave some instrument bleed.
+In Explore, enter a search or paste a YouTube video link. Blaze uses the video
+ID to preview a link and verifies the recording before playing it. If a search
+fails, choose **Try again**. If YouTube requires sign-in, choose **Open in YouTube**
+to watch the selected video in your browser. The browser keeps your sign-in.
+For practice, you can also open a local file.
+
+Explore sends search terms to YouTube and YouTube Music and uses listening
+history stored on your Mac for recommendations. Separation estimates the piano
+already present in a recording and can leave some instrument bleed.
 
 Settings, listening history, cached media and saved analyses live in
 `~/Library/Application Support/Blaze`. Downloads default to `~/Downloads/Blaze`.
@@ -46,8 +59,10 @@ The `.github/workflows/macos-app.yml` workflow builds Apple Silicon only and
 tests the packaged app on macOS 26 only. Chord-analysis models are copied
 from the checksum-pinned Windows release, not retrained. The BS-RoFormer, Spleeter piano and selected Mega instrument heads are separately
 staged from checksum-pinned exports. The legacy four-stem SCNet API remains for compatibility.
-`tools/stage_macos_studio.py` pins Node 22.20.0
-and builds the plain yt-dlp 2026.8.19 plus EJS 0.8.0 downloader, excluding optional GPL libraries. The build uses Python 3.12.10, PyInstaller 6.16.0,
+`tools/stage_macos_studio.py` pins Node 22.20.0 and verifies the yt-dlp license files.
+`tools/build_macos_downloader.py` packages yt-dlp 2026.12.12 with EJS 0.9.0,
+excludes optional GPL libraries and verifies both embedded JavaScript files
+against the installed EJS package. The build uses Python 3.12.10, PyInstaller 6.16.0,
 pywebview 6.1, NumPy 1.26.4 and ONNX Runtime 1.31.0. The Cocoa bridge is isolated
 from the shared interface and guards newer native classes at runtime.
 

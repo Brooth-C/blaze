@@ -7,6 +7,7 @@ from pathlib import Path
 import hashlib
 import io
 import json
+import sys
 import numpy as np
 import onnxruntime as ort
 from .meter import estimate_meter
@@ -92,6 +93,11 @@ class RhythmDetector:
             self.close()
             options=ort.SessionOptions();options.intra_op_num_threads=2;options.inter_op_num_threads=1
             options.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
+            if sys.platform == 'darwin' and self.runtime.backend == 'cpu':
+                # Replaying the allocation pattern for a 1,500-frame window
+                # raises peak memory while piano separation shares the Mac.
+                # Keep the CPU arena and dynamic session for the whole song.
+                options.enable_mem_pattern = False
             # ORT 1.31 MLProgram partitions can lose scalar ranks in dynamic
             # shape bounds. Resolve Beat This's frames before optimization so
             # those Slice bounds become constants. Preserve the exact original

@@ -144,6 +144,12 @@ class RoformerSeparator(Separator):
         self._load(event)
         return self._decode(source, decoded, event)
 
+    def _window_plan(self, count):
+        """Left reflection, padded length and starts that reach the retained audio."""
+        stride = self.segment_samples // 2
+        border = stride if count > 2 * stride else 0
+        return border, count + 2 * border, range(0, border + count, stride)
+
     def separate(self, source, output_dir, progress=None, cancel_event=None):
         segment, outputs = self.segment_samples, self.outputs
         event = cancel_event or threading.Event()
@@ -169,10 +175,10 @@ class RoformerSeparator(Separator):
                 try:
                     for path in paths.values():
                         stream = path.open('wb'); streams.append(stream); _write_header(stream, count)
-                    stride = segment // 2
-                    interleave = np.empty((stride, 2), dtype='<f4')
-                    border = stride if count > 2 * stride else 0
-                    total = count + 2 * border
+                    border, total, offsets = self._window_plan(count)
+                    stride = offsets.step
+                    last_samples = border + count - offsets[-1]
+                    interleave = np.empty((max(stride, last_samples), 2), dtype='<f4')
                     fade = segment // 10
                     weight = np.ones(segment, dtype=np.float32)
                     weight[:fade] = np.linspace(0, 1, fade)
@@ -180,10 +186,6 @@ class RoformerSeparator(Separator):
                     accumulated = np.zeros((len(outputs), 2, segment), dtype=np.float32)
                     denominator = np.zeros(segment, dtype=np.float32)
                     written_frames = 0
-                    # Chunks starting after the retained audio cannot contribute
-                    # to any output sample; avoid a full model pass over padding.
-                    offsets = range(0, min(total, border + count), stride)
-
                     def read_audio(offset):
                         length = min(segment, total - offset)
                         audio = source_chunk(pcm, offset, length, border, count)
@@ -191,7 +193,7 @@ class RoformerSeparator(Separator):
                             raise ValueError('The recording contains invalid audio samples.')
                         if length < segment:
                             audio = np.pad(audio, ((0, 0), (0, segment - length)),
-                                           mode='reflect' if length > stride else 'constant')
+                                           mode='reflect' if length > segment // 2 else 'constant')
                         return audio
 
                     def write_chunk(offset, estimates):
@@ -203,7 +205,7 @@ class RoformerSeparator(Separator):
                         current_weight = weight.copy()
                         if offset == 0:
                             current_weight[:fade] = 1
-                        elif offset + stride >= total:
+                        if offset == offsets[-1]:
                             current_weight[-fade:] = 1
                         if estimates.dtype == np.float32 and estimates.flags.owndata and estimates.flags.writeable:
                             # Model outputs are disposable after this overlap-add.
@@ -215,7 +217,9 @@ class RoformerSeparator(Separator):
                         else:
                             accumulated[:, :, :length] += estimates[:, :, :length] * current_weight[:length]
                         denominator[:length] += current_weight[:length]
-                        written = min(stride, total - offset)
+                        # The last window also owns the retained tail after
+                        # the final crossfade. Never emit right-side padding.
+                        written = last_samples if offset == offsets[-1] else stride
                         # This prefix is emitted now and discarded before the
                         # next chunk; the overlap tail must remain unmodified.
                         block = accumulated[:, :, :written]
@@ -237,10 +241,10 @@ class RoformerSeparator(Separator):
                     # A runner may overlap reconstruction with the next inference.
                     # It drains the ordered writer before we inspect the frame count.
                     with self._chunk_runner(read_audio, offsets, event, write_chunk) as run_chunk:
-                        for offset in offsets:
+                        for index, offset in enumerate(offsets):
                             check_cancel(event)
                             self.block_progress = lambda fraction: progress(
-                                .03 + .95 * min(1, (offset + min(stride, total - offset) * fraction) / total),
+                                .03 + .95 * min(1, (index + fraction) / len(offsets)),
                                 self.processing_message)
                             run_chunk(offset)
                             self.block_progress(1)

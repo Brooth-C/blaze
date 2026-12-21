@@ -144,6 +144,37 @@ class StemJobTests(unittest.TestCase):
         self.assertEqual(self.studio.name, 'Piano.wav')
         self.assertTrue(self.source.is_file())
 
+    def test_piano_speed_requires_a_valid_authenticated_mac_request(self):
+        path = '/api/piano-speed'
+        fast = {'speed': 'fast'}
+        self.assertEqual(self.request(path, fast, token=False)[0], 403)
+        self.assertEqual(self.request(path, fast, headers={'Origin': 'https://example.com'})[0], 403)
+        for body in ({}, {'speed': 'faster'}, {'speed': None}, {'speed': []}, {'speed': True}):
+            with self.subTest(body=body):
+                self.assertEqual(self.request(path, body)[0], 400)
+        self.assertEqual(json.loads(self.request('/api/state')[2])['pianoSpeed'], 'quality')
+        self.studio.presentation = 'desktop'
+        self.assertEqual(self.request(path, fast)[0], 404)
+        self.assertNotIn('pianoSpeed', json.loads(self.request('/api/state')[2]))
+        self.assertFalse(self.studio.appearance_path.exists())
+
+    def test_piano_speed_changes_only_apply_to_future_jobs(self):
+        self.separator.stems = ('piano', 'accompaniment')
+        status, _, body = self.request('/api/piano-speed', {'speed': 'fast'})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body), {'pianoSpeed': 'fast'})
+        self.assertEqual(self.request('/api/stems-start', {'mode': 'piano'})[0], 200)
+        self.assertTrue(self.separator.started.wait(2))
+        self.assertEqual(self.separator.piano_speed, 'fast')
+        self.assertEqual(self.request('/api/piano-speed', {'speed': 'quality'})[0], 200)
+        self.assertEqual(self.finish()['sessions'][0]['pianoSpeed'], 'fast')
+        restored, jobs = self.restored_jobs(self.source)
+        self.assertEqual(restored.state_snapshot()['pianoSpeed'], 'quality')
+        self.assertEqual(jobs.snapshot()['sessions'][0]['pianoSpeed'], 'fast')
+        self.jobs.start('piano')
+        self.assertEqual(self.finish()['sessions'][0]['pianoSpeed'], 'quality')
+        self.assertEqual(self.separator.piano_speed, 'quality')
+
     def test_piano_request_dispatches_native_model_in_background(self):
         self.jobs.separator_factory = None
         self.jobs.models = self.root / 'model-dispatch'
@@ -335,6 +366,23 @@ class StemJobTests(unittest.TestCase):
             self.assertEqual(jobs.selected_stem(), stem)
         self.assertEqual(restored.source_identity(jobs.recording_source(identity)), key)
         self.assertNotIn(str(self.root), json.dumps(jobs.snapshot()))
+
+    def test_legacy_piano_pairs_are_quality_and_unknown_speeds_are_rejected(self):
+        self.separator.stems = ('piano', 'accompaniment')
+        self.jobs.start('piano')
+        identity = self.finish()['jobId']
+        sidecar = self.jobs.root / identity / 'session.json'
+        record = json.loads(sidecar.read_text())
+        record.pop('pianoSpeed', None)
+        sidecar.write_text(json.dumps(record))
+        _, jobs = self.restored_jobs(self.source)
+        self.assertEqual(jobs.snapshot()['sessions'][0]['pianoSpeed'], 'quality')
+        self.assertIsNone(jobs.worker)
+        for speed in ('unsupported', [], None):
+            with self.subTest(speed=speed):
+                sidecar.write_text(json.dumps(dict(record, pianoSpeed=speed)))
+                _, jobs = self.restored_jobs(self.source)
+                self.assertEqual(jobs.snapshot()['sessions'], [])
 
     def test_imported_original_stays_recoverable_after_app_restart(self):
         self.request('/api/import', raw=wav_bytes(), headers={'X-File-Name': 'Learning song.wav'})

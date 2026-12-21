@@ -149,9 +149,10 @@
     byId('stems-piano').onclick = () => start('piano');
     byId('stems-close').onclick = () => dialog.close();
     dialog.addEventListener('close', () => {
-        const visible = window.BlazeLogicVisual?.scope === 'live-session'
-            ? (!byId('studio-panel').hidden ? byId('duplicate-track') : taskButton) : button;
-        (visible || button).focus();
+        // A job can finish or change views while its details are open.
+        const target = [byId('practice-preparation-details'), byId('practice-piano'), taskButton, button]
+            .find(node => node && !node.disabled && node.getClientRects().length);
+        target?.focus({preventScroll: true});
     });
     byId('stems-cancel').onclick = async () => {
         if (submitting) return;

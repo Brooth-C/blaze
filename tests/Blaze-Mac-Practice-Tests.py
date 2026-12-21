@@ -281,6 +281,54 @@ class PracticeTests(unittest.TestCase):
         self.assertEqual(next_studio.stems.selected_stem(), 'accompaniment')
         self.assertEqual(opened['recordingId'], before)
 
+    def test_piano_preference_defaults_safely_and_failed_save_preserves_other_settings(self):
+        path = self.studio.appearance_path
+        for settings in ({'appearance': 'light'}, {'appearance': 'light', 'pianoSpeed': []}):
+            with self.subTest(settings=settings):
+                path.write_text(json.dumps(settings))
+                studio, _ = self.make_studio()
+                self.assertEqual(studio.state_snapshot()['pianoSpeed'], 'quality')
+                self.assertEqual(studio.appearance, 'light')
+                with patch.object(Path, 'replace', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                    studio.set_piano_speed('fast')
+                self.assertEqual(studio.state_snapshot()['pianoSpeed'], 'quality')
+                self.assertEqual(json.loads(path.read_text()), settings)
+                self.assertFalse(path.with_suffix('.tmp').exists())
+
+    def test_fast_pair_survives_restart_and_remains_available_until_quality_upgrade(self):
+        self.studio.set_piano_speed('fast')
+        self.studio.set_rhythm_backend('coreml')
+        self.studio.set_appearance('dark')
+        fast = self.prepare_piano()
+        saved = self.save(mode='piano')['saved']
+        self.studio.close()
+        self.studio, self.practice = self.make_studio()
+        self.assertEqual(self.studio.state_snapshot()['pianoSpeed'], 'fast')
+        reopened = self.practice.open({'id': saved['id']})
+        self.assertEqual(reopened['pianoJobId'], fast)
+        self.assertFalse(reopened['pianoNeedsUpgrade'])
+        self.assertEqual(self.studio.stems.selected_stem(), 'piano')
+
+        self.studio.set_piano_speed('quality')
+        state = self.practice.snapshot()
+        self.assertTrue(state['pianoNeedsUpgrade'])
+        self.assertFalse(state['pianoCanUpgrade'])
+        self.assertEqual(state['pianoJobId'], fast)
+        self.assertIsNone(self.studio.stems.worker)
+        for stem in ('piano', 'accompaniment'):
+            self.assertTrue(self.studio.stems.file(fast, stem).is_file())
+        self.studio.stems.select(fast, 'source')
+        self.assertTrue(self.practice.snapshot()['pianoCanUpgrade'])
+        quality = self.prepare_piano()
+        self.assertNotEqual(quality, fast)
+        for speed in ('quality', 'fast'):
+            self.studio.set_piano_speed(speed)
+            state = self.practice.snapshot()
+            self.assertFalse(state['pianoNeedsUpgrade'])
+            self.assertEqual(state['pianoJobId'], quality)
+            self.assertEqual(state['current']['pianoJobId'], quality)
+            self.assertEqual(state['recordingId'], reopened['recordingId'])
+
     def test_missing_piano_outputs_fall_back_to_known_original(self):
         job = self.prepare_piano()
         saved = self.save(mode='piano')['saved']
@@ -289,6 +337,30 @@ class PracticeTests(unittest.TestCase):
         self.assertEqual(opened['settings']['mode'], 'original')
         self.assertIn('original', opened['notice'])
         self.assertEqual(self.studio.source.read_bytes(), self.source.read_bytes())
+
+    def test_library_validates_only_matching_pairs_once_and_rechecks_on_refresh(self):
+        first = self.prepare_piano()
+        first_id = self.save(mode='piano')['saved']['id']
+        newer = self.prepare_piano()
+        self.studio.select_source(self.other, self.other.name)
+        second = self.prepare_piano()
+        second_id = self.save(mode='piano')['saved']['id']
+        jobs = self.studio.stems
+        with patch.object(jobs, 'file', wraps=jobs.file) as lookup:
+            state = self.practice.snapshot()
+        pairs = {item['id']: item['pianoJobId'] for item in state['sessions']}
+        self.assertEqual(pairs, {first_id: newer, second_id: second})
+        self.assertEqual(state['current']['pianoJobId'], second)
+        for stem in ('piano', 'accompaniment'):
+            self.assertCountEqual([call.args[0] for call in lookup.call_args_list if call.args[1] == stem],
+                                  [newer, second])
+        jobs.file(newer, 'piano').unlink()
+        jobs.file(second, 'accompaniment').unlink()
+        state = self.practice.snapshot()
+        pairs = {item['id']: item['pianoJobId'] for item in state['sessions']}
+        self.assertEqual(pairs, {first_id: first, second_id: None})
+        self.assertIsNone(state['pianoJobId'])
+        self.assertTrue(state['current']['available'])
 
     def test_completed_analysis_is_saved_and_restored_without_running_models(self):
         saved = self.save()['saved']

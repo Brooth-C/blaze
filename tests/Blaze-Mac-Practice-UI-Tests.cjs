@@ -99,7 +99,7 @@ async function mode(page,name){
   const check=spawnSync(obscura,['fetch',base,'--allow-private-network','--timeout','10','--eval','JSON.stringify({title:document.title,practice:!!document.getElementById("practice-workspace"),play:!!document.getElementById("practice-play")})'],{encoding:'utf8',timeout:20000});
   assert.equal(check.status,0,check.stderr);assert.match(check.stdout,/practice[^,]*true/);console.log('Obscura: practice screen renders.');
  }
- browser=await chromium.launch({args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
+ browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM||undefined,args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
  let page=await pageFor(base);await page.waitForFunction(()=>window.BlazeMacStudio.snapshot().waveformReady);
  assert.equal(await page.locator('audio,video').count(),1);
  // A paused, settled screen should not rewrite its controls on every timer tick.

@@ -9,6 +9,8 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import wave
@@ -28,6 +30,43 @@ def fixture(path):
             t = i / rate
             value = sum(math.sin(2 * math.pi * 440 * 2 ** ((note - 69) / 12) * t) for note in chord)
             output.writeframesraw(struct.pack('<h', int(value * 5000)))
+
+
+def check_explore_playback(tools, work, port):
+    """Test the actual selection and conversion pipeline with local media."""
+    from music_studio.discovery import Discovery, normalize
+
+    class FixtureDiscovery(Discovery):
+        def _command(self, job, arguments, **kwargs):
+            # Replace only the remote lookup. Keep the format selection,
+            # ID receipt, downloader and FFmpeg exactly as shipped.
+            assert arguments[-2:] == ['--', 'https://www.youtube.com/watch?v=abcdefghijk']
+            return super()._command(job, arguments[:-2] + ['--load-info-json', str(source)], **kwargs)
+
+    shutil.copy2(Path(__file__).parent / 'media/playback-avc-aac.mp4', work / 'sample.mp4')
+    fixtures = {
+        'audio': ('Advanced-chords.opus', dict(ext='opus', vcodec='none', acodec='opus'), {'aac'}),
+        'video': ('sample.mp4', dict(ext='mp4', vcodec='avc1.42C01E', acodec='mp4a.40.2', height=90), {'aac', 'h264'}),
+    }
+    with tempfile.TemporaryDirectory(prefix='Blaze Explore ') as folder:
+        source = Path(folder) / 'fixture.json'
+        catalogue = FixtureDiscovery(Path(folder), tools, tools / 'ffmpeg', verify_playback=True)
+        try:
+            item = catalogue._public(normalize({'id': 'abcdefghijk', 'title': 'Playback test'}))
+            for mode, (file, attrs, expected) in fixtures.items():
+                stream = dict(format_id='1', url=f'http://127.0.0.1:{port}/{file}', **attrs)
+                source.write_text(json.dumps(dict(id=item['id'], title=item['title'],
+                                                   webpage_url=item['url'], formats=[stream])))
+                request = catalogue.prepare({'item': item, 'mode': mode})['requestId']
+                assert catalogue.jobs[request]['done'].wait(60), 'Playback preparation timed out'
+                result = catalogue.status(request)
+                assert result['status'] == 'ready', result
+                media, selected = catalogue.select(request)
+                assert selected['id'] == item['id']
+                probe = run(tools / 'ffprobe', '-v', 'error', '-of', 'json', '-show_entries', 'stream=codec_name', media)
+                assert {s['codec_name'] for s in json.loads(probe.stdout)['streams']} == expected, probe.stdout
+        finally:
+            catalogue.close()
 
 
 def packaged_metal_timing(log):
@@ -57,6 +96,8 @@ def main():
     parser.add_argument('--arch', choices=('arm64', 'x86_64'), required=True)
     args = parser.parse_args()
     app, work = args.app.resolve(), args.work.resolve()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.build_macos_downloader import VERSIONS
     work.mkdir(parents=True, exist_ok=True)
     resources = app / 'Contents/Resources'
     # PyInstaller macOS layout preserves the binary/data symlinks in Resources.
@@ -74,7 +115,9 @@ def main():
         version = run(tools / name, '-version').stdout
         assert '--disable-gpl' in version and '--disable-nonfree' in version
     assert run(tools / 'node', '--version').stdout.strip() == 'v22.20.0'
-    assert run(tools / 'yt-dlp', '--version').stdout.strip() == '2026.10.26'
+    manifest = resources / 'licenses/External-tools/Blaze-downloader-manifest.json'
+    assert json.loads(manifest.read_text())['packages'] == VERSIONS
+    assert run(tools / 'yt-dlp', '--version').stdout.strip() == VERSIONS['yt-dlp']
     audio = work / 'Advanced-chords.wav'
     fixture(audio)
     for suffix, codec in [('mp3', 'libmp3lame'), ('m4a', 'aac'), ('flac', 'flac'), ('ogg', 'libvorbis'), ('opus', 'libopus')]:
@@ -95,8 +138,6 @@ def main():
     assert 'Ensemble' in str(result['model'])
     # Exercise the real packaged downloader, decoder and output path without
     # relying on a third-party site's uptime, accounts or anti-bot policy.
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from music_studio.server import LoopbackHTTPServer
     server = LoopbackHTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory=str(work)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -105,6 +146,7 @@ def main():
         run(tools / 'yt-dlp', '--no-update', '--no-playlist', '--ffmpeg-location', tools,
             '-x', '--audio-format', 'wav', '-o', output, f'http://127.0.0.1:{server.server_port}/{audio.name}')
         assert output.is_file() and output.stat().st_size > 100
+        check_explore_playback(tools, work, server.server_port)
     finally:
         server.shutdown()
         server.server_close()

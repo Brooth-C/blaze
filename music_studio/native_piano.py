@@ -48,6 +48,7 @@ def piano_and_backing(audio, piano):
 
 class NativePianoSeparator(InstrumentSeparator):
     outputs = ('piano', 'accompaniment')
+    piano_speed = 'quality'
     other_index = 1
     processing_message = 'Separating the piano and preserving its detail…'
     completed_message = 'Your piano and accompaniment are ready.'
@@ -55,6 +56,22 @@ class NativePianoSeparator(InstrumentSeparator):
     def __init__(self, model_directory=None, ffmpeg='ffmpeg', runtime_backend=None):
         super().__init__(model_directory, ffmpeg, runtime_backend=runtime_backend)
         self.piano_directory = self.directory.parent / 'native-piano'
+
+    def _window_plan(self, count):
+        if self.piano_speed != 'fast':
+            return super()._window_plan(count)
+        segment = self.segment_samples
+        if count <= segment:
+            return 0, count, range(0, count, segment)
+        # Keep the full 20-second input. Balance starts across the recording
+        # so every join gets at least the model's two-second fade and no
+        # trailing inference runs on a mostly empty window.
+        max_stride = segment - segment // 10
+        windows = 1 + (count - segment + max_stride - 1) // max_stride
+        stride = min(max_stride, (count + windows - 1) // windows)
+        total = (windows - 1) * stride + segment
+        border = (total - count) // 2
+        return border, total, range(0, windows * stride, stride)
 
     def _load(self, event):
         super()._load(event)

@@ -73,6 +73,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--backend', choices=['cpu', 'coreml', 'mlx'], default='cpu')
     parser.add_argument('--mode', choices=['piano', 'piano-legacy'], default='piano')
+    parser.add_argument('--piano-speed', choices=['quality', 'fast'], default='quality')
     parser.add_argument('--runs', type=int, choices=range(1, 6), default=2)
     parser.add_argument('--reference', type=Path, help='CPU benchmark.json for numeric output comparison')
     args = parser.parse_args()
@@ -81,6 +82,8 @@ def main():
         parser.error('Measure Blaze stems on macOS26 Apple Silicon only.')
     if args.mode == 'piano-legacy' and args.backend != 'cpu':
         parser.error('The legacy Spleeter baseline uses CPU execution.')
+    if args.mode == 'piano-legacy' and args.piano_speed != 'quality':
+        parser.error('The legacy Spleeter baseline does not support Fast separation.')
     source = args.source.resolve(strict=True)
     if not source.is_file() or not 0 < source.stat().st_size <= 2 * 1024**3:
         parser.error('Choose a local recording smaller than 2 GB.')
@@ -104,14 +107,17 @@ def main():
     if args.reference:
         baseline = json.loads(args.reference.read_text())
         if (baseline.get('input_sha256') != checksum or baseline.get('mode') != args.mode
+                or baseline.get('piano_speed', 'quality') != args.piano_speed
                 or baseline.get('backend_requested') != 'cpu' or not baseline.get('runs') or baseline.get('error')):
-            parser.error('Reference must be a successful CPU run of the same mode and recording.')
+            parser.error('Reference must be a successful CPU run of the same mode, speed and recording.')
     report = {'mode': args.mode, 'backend_requested': args.backend, 'ort': ort.__version__,
               'macos': platform.mac_ver()[0], 'chip': command('sysctl', '-n', 'machdep.cpu.brand_string'),
               'physical_memory_bytes': int(command('sysctl', '-n', 'hw.memsize')),
               'input_sha256': checksum, 'audio_seconds': duration,
               'notes': ['RSS is process-lifetime high-water, not a separate peak for each run.',
                         'No musical quality or superiority is inferred from these timings.'], 'runs': []}
+    if args.mode == 'piano':
+        report['piano_speed'] = args.piano_speed
     if args.backend == 'coreml':
         report['notes'].extend(['CoreML profile events prove delegation, not physical GPU utilization.',
                                 'Cold/warm refers to this fresh private compilation cache.'])
@@ -124,6 +130,8 @@ def main():
         for index in range(args.runs):
             implementation = MlxPianoSeparator if args.backend == 'mlx' else NativePianoSeparator
             engine = (implementation if args.mode == 'piano' else PianoSeparator)(args.models)
+            if args.mode == 'piano':
+                engine.piano_speed = args.piano_speed
             if args.mode == 'piano' and args.backend != 'mlx':
                 engine.runtime = StemRuntime(backend=args.backend, cache=args.output/'coreml-cache',
                                              profile=args.output/'profiles'/str(index))
@@ -146,6 +154,8 @@ def main():
                    'outputs': {name: path.stat().st_size for name, path in paths.items()}}
             if args.backend == 'mlx':
                 run['mlx_execution'] = engine.mlx_records
+                run['inference_windows'] = len(engine.mlx_records)
+                run['silent_windows'] = engine.silent_chunks
             report['runs'].append(run)
             if args.reference:
                 comparison = {name: compare_wavs(args.reference.parent/'run-0'/(name+'.wav'), path)

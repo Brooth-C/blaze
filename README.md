@@ -28,7 +28,7 @@ Windows · macOS · Linux · Android
 The Mac app focuses on **Explore and Practice**: find a song, isolate piano and
 backing, transpose playback and chords, loop passages, and download either WAV
 or both separate WAVs in a ZIP. Advanced Studio is removed from the latest Mac
-build and its development is paused. See [Mac 0.19.11](docs/RELEASE-0.19.11.md)
+build and its development is paused. See [Mac 0.19.13](docs/RELEASE-0.19.13.md)
 and the [research notes](docs/MAC-PRACTICE-POLISH-RESEARCH.md).
 
 Existing Windows,
