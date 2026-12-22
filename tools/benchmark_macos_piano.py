@@ -1,12 +1,15 @@
 """Compare the released and current piano evaluators on the same Metal device."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
 import platform
+import plistlib
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
@@ -19,6 +22,79 @@ from music_studio.mlx_piano_model import (
 )
 
 BASELINE = '4e4122045a9b42cfeb7a4abbc513094084811d94'  # Stable 0.19.10.
+RELEASE_1913 = '83e952e05592c95089b98db1ba5ad3003a70bf93'
+RELEASE_1913_SHA256 = '5635886d3ee30e1dc2e83a3f4ce5a88dd42820f65bb571d4d3b54a6ff6ea74bd'
+
+
+def device_utilization():
+    """Read Apple's device-wide counter when exposed. Never infer it from inference time."""
+    try:
+        raw = subprocess.check_output(
+            ['/usr/sbin/ioreg', '-a', '-r', '-c', 'IOAccelerator', '-d', '1'],
+            stderr=subprocess.DEVNULL, timeout=2)
+        entries = plistlib.loads(raw)
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        return None
+    if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+        return None
+    stats = entries[0].get('PerformanceStatistics')
+    value = stats.get('Device Utilization %') if isinstance(stats, dict) else None
+    return value if type(value) in (float, int) and 0 <= value <= 100 else None
+
+
+@contextmanager
+def sample_gpu(enabled):
+    """Optional benchmark diagnostics only. Avoid running a profiler inside the app."""
+    samples = []
+    if not enabled or device_utilization() is None:
+        yield samples
+        return
+    stop = threading.Event()
+
+    def sample():
+        while not stop.wait(.5):
+            value = device_utilization()
+            if value is not None and not stop.is_set():
+                samples.append(value)
+
+    monitor = threading.Thread(target=sample, name='metal-profile')
+    monitor.start()
+    try:
+        yield samples
+    finally:
+        stop.set()
+        monitor.join()
+
+
+def released_model(path):
+    """Execute only a reviewed release, including in shallow CI checkouts."""
+    if path is None:
+        commit = BASELINE
+        source = subprocess.check_output(['git', 'show', commit+':music_studio/mlx_piano_model.py'], cwd=ROOT)
+    else:
+        commit = RELEASE_1913
+        source = path.read_bytes()
+        if hashlib.sha256(source).hexdigest() != RELEASE_1913_SHA256:
+            raise ValueError('Expected the original Blaze 0.19.13 mlx_piano_model.py.')
+    namespace = {}
+    exec(compile(source, '<released-piano-evaluator>', 'exec'), namespace)
+    return commit, namespace['PianoModel']
+
+
+def check_mask(value, reference, frames):
+    if value.dtype != np.float32 or value.shape != (1, 1, 2050, frames, 2) or not np.isfinite(value).all():
+        raise ValueError('Expected a finite, full-context FP32 mask.')
+    if reference is not None and not np.array_equal(value.view(np.uint32), reference.view(np.uint32)):
+        raise ValueError('The model output differs from the released FP32 mask at the bit level.')
+
+
+def summarize(runs):
+    samples = {name: [r for r in runs if r['evaluator'] == name and not r['warmup']]
+               for name in ('released', 'candidate')}
+    medians = {name: statistics.median(r['seconds'] for r in rows) for name, rows in samples.items()}
+    return {'median_seconds': medians, 'speedup': medians['released']/medians['candidate'],
+            'max_peak_mlx_allocated_bytes': {
+                name: max(r['peak_mlx_allocated_bytes'] for r in rows) for name, rows in samples.items()}}
 
 
 def compare_operations(mx, original, fused):
@@ -132,6 +208,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--assets', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--sample-gpu', action='store_true',
+                        help='Sample device-wide GPU utilization during inference where available. '
+                             'Sampling may affect timing. An empty list means no readings.')
+    parser.add_argument('--baseline-model', type=Path,
+                        help='Compare full masks bit for bit with the original 0.19.13 mlx_piano_model.py. '
+                             'Omit this option for the 0.19.10 comparison and operation profiles.')
     parser.add_argument('--batch-tokens', type=int, choices=(0,16384,32768,65536),
                         help='Apply the same independent batch limit to both versions (0 for full batching).')
     args = parser.parse_args()
@@ -145,13 +227,11 @@ def main():
     with path.open('rb') as stream:
         if path.stat().st_size != WEIGHTS['bytes'] or hashlib.file_digest(stream, 'sha256').hexdigest() != WEIGHTS['sha256']:
             raise ValueError('Use the reviewed original FP32 weights.')
-    # Execute only this fixed, reviewed release's evaluator, never a supplied ref.
-    original = subprocess.check_output(['git', 'show', BASELINE+':music_studio/mlx_piano_model.py'], cwd=ROOT, text=True)
-    namespace = {}
-    exec(compile(original, '<released-piano-evaluator>', 'exec'), namespace)
-    implementations = {'released': namespace['PianoModel'], 'candidate': PianoModel}
+    commit, original = released_model(args.baseline_model)
+    strict = args.baseline_model is not None
+    implementations = {'released': original, 'candidate': PianoModel}
     spectrum = np.random.default_rng(5333).normal(0, .02, (1, 2050, 1723, 2)).astype('float32')
-    report = {'baseline_commit': BASELINE, 'batch_tokens': args.batch_tokens,
+    report = {'baseline_commit': commit, 'batch_tokens': args.batch_tokens, 'bitwise_required': strict,
         'chip': subprocess.check_output(
         ['sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip(),
         'macos': platform.mac_ver()[0], 'device': mx.metal.device_info(),
@@ -177,27 +257,38 @@ def main():
                 # Warming a discarded instance does not warm the next one.
                 warm_start = time.monotonic()
                 warm = model.predict(spectrum)
-                if not np.isfinite(warm).all():
+                if strict:
+                    check_mask(warm, reference, spectrum.shape[2])
+                    if reference is None:
+                        reference = np.array(warm, copy=True)
+                elif not np.isfinite(warm).all():
                     raise ValueError('The GPU warm-up returned invalid samples.')
                 del warm
                 mx.synchronize(model.stream)
                 warm_seconds = time.monotonic()-warm_start
                 swap_before = subprocess.check_output(['sysctl','-n','vm.swapusage'],text=True).strip()
                 mx.reset_peak_memory()
-                start = time.monotonic()
-                actual = model.predict(spectrum)
-                elapsed = time.monotonic()-start
+                with sample_gpu(args.sample_gpu) as samples:
+                    start = time.monotonic()
+                    actual = model.predict(spectrum)
+                    mx.synchronize(model.stream)
+                    elapsed = time.monotonic()-start
                 peak = mx.get_peak_memory()
                 batch_tokens = getattr(model,'batch_tokens',0)
                 swap_after = subprocess.check_output(['sysctl','-n','vm.swapusage'],text=True).strip()
             finally:
                 model.close()
-            if not np.isfinite(actual).all():
-                raise ValueError('The model returned non-finite samples.')
-            if reference is None:
-                reference = np.array(actual,copy=True)
-            delta = actual.astype('float64')-reference
-            error = {'rms': float(np.sqrt(np.mean(delta*delta))), 'max_abs': float(np.abs(delta).max())}
+            if strict:
+                check_mask(actual, reference, spectrum.shape[2])
+                error = {'rms': 0., 'max_abs': 0.}
+            else:
+                if not np.isfinite(actual).all():
+                    raise ValueError('The model returned non-finite samples.')
+                if reference is None:
+                    reference = np.array(actual,copy=True)
+                delta = actual.astype('float64')-reference
+                error = {'rms': float(np.sqrt(np.mean(delta*delta))), 'max_abs': float(np.abs(delta).max())}
+                del delta
             run = {'evaluator': name, 'warmup': index < 2, 'seconds': elapsed,
                    'fused_attention_norm': fused_norm, 'fused_residual_norm': fused_residual,
                    'band_groups': band_groups, 'packed_time_values': packed_time_values,
@@ -205,14 +296,20 @@ def main():
                    'instance_warmup_seconds': warm_seconds, 'sequence_batch_tokens': batch_tokens,
                    'swap_before': swap_before, 'swap_after': swap_after,
                    'peak_mlx_allocated_bytes': peak, 'baseline_mask_error': error}
+            if args.sample_gpu:
+                run['device_gpu_utilization_percent'] = samples
             report['runs'].append(run)
             print(json.dumps(run), flush=True)
             if error['rms'] >= 1e-5 or error['max_abs'] >= 1e-3:
                 raise ValueError('The candidate failed full-context numerical parity.')
-            del actual, delta
-        report['median_seconds'] = {name: statistics.median(r['seconds'] for r in report['runs']
-            if r['evaluator'] == name and not r['warmup']) for name in implementations}
-        report['speedup'] = report['median_seconds']['released']/report['median_seconds']['candidate']
+            del actual
+        summary = summarize(report['runs'])
+        if strict:
+            summary['bitwise_parity'] = True
+        report.update(summary)
+        if strict:
+            print(json.dumps({'baseline_commit': commit, **summary}), flush=True)
+            return
         # Keep isolated profiling out of the model trials and the shipping app.
         model = PianoModel(path)
         try:

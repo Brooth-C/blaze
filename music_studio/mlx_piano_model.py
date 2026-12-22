@@ -78,6 +78,9 @@ _NORM_SCALE = """
 
 
 _ATTENTION_NORM = _NORM_LOAD + _NORM_SCALE
+# Four independent rows share a threadgroup. The x dimension still fills
+# exactly one SIMD group, so simd_sum never crosses a row or changes order.
+_NORM_GROUP = (32, 4, 1)
 _RESIDUAL_NORM = _NORM_LOAD + """
         uint delta = b * update_strides[0] + t * update_strides[1];
         v += update[delta + feature * update_strides[2]];
@@ -87,13 +90,13 @@ _RESIDUAL_NORM = _NORM_LOAD + """
 
 def _residual_and_norm(kernel, x, update, gamma):
     batch, length, _ = x.shape
-    return kernel(inputs=[x, update, gamma], grid=(32, length, batch), threadgroup=(32, 1, 1),
+    return kernel(inputs=[x, update, gamma], grid=(32, length, batch), threadgroup=_NORM_GROUP,
                   output_shapes=[x.shape, x.shape], output_dtypes=[x.dtype, x.dtype])
 
 
 def _normalize_attention(kernel, x, gamma):
     batch, length, _ = x.shape
-    return kernel(inputs=[x, gamma], grid=(32, length, batch), threadgroup=(32, 1, 1),
+    return kernel(inputs=[x, gamma], grid=(32, length, batch), threadgroup=_NORM_GROUP,
                   output_shapes=[x.shape], output_dtypes=[x.dtype])[0]
 
 
@@ -102,6 +105,13 @@ def _metal_batch_tokens(info):
     # whole-batch QKV projection larger than 600 MiB.
     memory = info.get('memory_size') or info.get('total_memory') or 0
     return 32768 if memory <= 8 * 1024**3 else 0
+
+
+def _metal_cache_limit(info):
+    # Three large projection buffers fit in 512 MiB at the 8 GB batch size.
+    # Keep the smaller cache on devices with a low or unknown working set.
+    working_set = info.get('max_recommended_working_set_size') or 0
+    return (512 if working_set >= 4 * 1024**3 else 256) * 1024**2
 
 
 def _batch_width(sequences, context, budget):
@@ -209,9 +219,10 @@ class PianoModel:
             raise ValueError('A Metal GPU is required for the MLX piano backend.')
         self.stream = mx.new_stream(mx.gpu if require_gpu else mx.cpu)
         # Batch independent sequences, never their attention/context dimension.
-        self.batch_tokens = _metal_batch_tokens(mx.device_info(mx.gpu)) if require_gpu else 0
+        device_info = mx.device_info(mx.gpu) if require_gpu else {}
+        self.batch_tokens = _metal_batch_tokens(device_info) if require_gpu else 0
         # Cached free buffers are bounded; this is not a hard process-RSS cap.
-        self.old_cache_limit = mx.set_cache_limit(256*1024**2)
+        self.old_cache_limit = mx.set_cache_limit(_metal_cache_limit(device_info))
         try:
             with mx.stream(self.stream):
                 self.weights = mx.load(str(path))
@@ -481,40 +492,36 @@ class PianoModel:
             if x.shape[0] > batch:
                 check()
             part = x[start:start+batch] if x.shape[0] > batch else x
-            piece = self._transformer_block(part, prefix, check, previous=previous)
+            piece = self._transformer_block(part, prefix, check)
             pieces.append(piece)
-            if start + batch < x.shape[0]:
+            last = start + batch >= x.shape[0]
+            if last and len(pieces) > 1:
+                piece = mx.concatenate(pieces, axis=0)
+
+            # Submit attention and feed-forward together. Queue one complete
+            # batch ahead, including the join and the transition to a new axis.
+            check()  # First-use tracing can take time. Recheck before dispatch.
+            if handoff or not last or previous is not None:
                 mx.async_eval(piece)
-                previous = piece
                 check()
+            if previous is not None:
+                mx.eval(previous)
+                check()
+            previous = piece
+        if not handoff:
+            mx.eval(previous)
+            check()
+        return previous
 
-        # Submit the final feed-forward and join together. The next axis
-        # queues its first attention before waiting on this exact array.
-        result = mx.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
-        if handoff:
-            mx.async_eval(result)
-        else:
-            mx.eval(result)
-        check()
-        return result
-
-    def _transformer_block(self, x, prefix, check, *, previous=None):
-        mx = self.mx
+    def _transformer_block(self, x, prefix, check):
         update = self.attention(x, prefix+'.0')
         if self.residual_norm_kernel is None:
             x = x + update
-            mx.async_eval(x)
         else:
             x, normalized = _residual_and_norm(self.residual_norm_kernel, x, update,
                                                 self.weights[prefix+'.1.net.0.gamma'])
-            mx.async_eval(x, normalized)
         del update
         check()
-        # Bound queued work to one independent batch, including the
-        # transition between the two attention axes on the same stream.
-        if previous is not None:
-            mx.eval(previous)
-            check()
         params = (self.weights[prefix+'.1.net.1.weight'], self.weights[prefix+'.1.net.1.bias'],
                   self.weights[prefix+'.1.net.4.weight'], self.weights[prefix+'.1.net.4.bias'])
         if self.residual_norm_kernel is not None:

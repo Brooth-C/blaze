@@ -297,6 +297,7 @@ jobs:
           python tests/Blaze-Mac-Chord-Frontend-Tests.py
           python tests/Blaze-Mac-Native-Piano-Tests.py
           python tests/Blaze-Mac-MLX-Piano-Tests.py
+          python tests/Blaze-Mac-Metal-Benchmark-Tests.py
           python tests/Blaze-Mac-Piano-Tests.py
           python tests/Blaze-Mac-Roformer-Tests.py
           python tests/Blaze-Mac-Instruments-Tests.py

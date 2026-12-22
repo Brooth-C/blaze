@@ -81,14 +81,20 @@ gates. This removes 126 separate bias additions per 20-second window on an
 in frame order so the bands can be flattened without a separate reorder.
 The CPU reference keeps the original arithmetic for comparison.
 
-Blaze queues at most one attention batch ahead of the current feed-forward
-calculation. The first batch of each time or frequency pass goes onto the same
-Metal stream before the host waits for the preceding pass. The host can queue
-the final normalization and mask head while the GPU finishes the last pass.
+Blaze submits attention, residual normalization and the feed-forward
+calculation together for each independent batch. The final batch includes
+the join. A single Metal stream receives the next batch before the host waits
+for the preceding one, even when switching axes. At most one batch can wait
+behind the active batch. Blaze checks for cancellation before submitting work
+and after each wait. The fused normalization kernels group four rows together,
+with a separate 32-lane SIMD group for each row, including at the tail.
+
 The 8 GB limit stays at 32,768 tokens. Blaze balances the independent
 sequences over four batches per axis. The time pass uses 16, 16, 16 and 14
 sequences of 1,723 frames. The frequency pass uses 448, 448, 448 and 379
 sequences of 62 bands. Each full frequency batch fills 64-row matrix tiles.
+That yields 96 asynchronous transformer submissions per window, down from
+192 in 0.19.13. MLX still decides how to split those graphs into Metal commands.
 The largest single FP32 query/key/value projection drops from 191.82 MiB
 to 162.75 MiB. Use the device benchmark for overall memory and timing.
 MLX checks the entire complex mask for finite values, applies it to the original
@@ -105,8 +111,11 @@ A whole padded window of bitwise zero samples can bypass inference because
 applying any finite mask to a zero spectrum yields silence. Any nonzero sample
 in either channel keeps the full inference path. There is no amplitude cutoff.
 
-The existing 256 MiB free-buffer cache is reused across layers and
-the feed-forward subgraph is compiled with each layer's FP32 parameters supplied
+Blaze allows MLX to reuse up to 512 MiB of free buffers when Metal reports a
+recommended working set of at least 4 GiB. It keeps the 256 MiB setting for
+smaller or unavailable device reports and the CPU reference. Blaze restores
+the previous cache setting when the job ends. The feed-forward subgraph is
+compiled with each layer's FP32 parameters supplied
 as inputs, allowing MLX to fuse its elementwise work without capturing a layer's
 weights. Its original norm clamp and exact-erf GELU are retained. The cache is
 cleared when the model closes, including failed/cancelled jobs. This is a cache
@@ -175,11 +184,13 @@ downloader dependencies. This does not replace the existing packaging workflow.
 
 ## GPU routing for the other models
 
-On Apple Silicon, every ONNX inference session now defaults to ONNX Runtime's
-Core ML provider with `CPUAndGPU`, covering chord recognition, structured chord
-models, rhythm analysis, SCNet, Spleeter, RoFormer and instrument models. The
-native piano-isolation mode uses MLX/Metal instead. `BLAZE_STEM_BACKEND=cpu`
-explicitly opts all ONNX paths back into CPU inference. On other platforms, CPU
+On Apple Silicon, Blaze defaults to ONNX Runtime's Core ML provider with
+`CPUAndGPU` for neural chord recognition, structured chord models, SCNet,
+Spleeter, RoFormer and instrument models. Chord preprocessing and background
+rhythm analysis use CPU by default. Advanced settings offers Core ML for
+rhythm analysis. [Mac chord measurements](MAC-CHORD-PERFORMANCE.md) explain
+the split. Piano isolation uses MLX/Metal. `BLAZE_STEM_BACKEND=cpu`
+opts ONNX stem models into CPU inference. On other platforms, CPU
 remains the default. The Mac workflow pins ORT 1.31.0 and fails on Apple Silicon
 if the Core ML provider is missing instead of silently selecting CPU.
 
@@ -263,6 +274,50 @@ Core ML reports also include per-graph session creation records. Initial Core
 ML compilation uses a new private cache; the next run reuses it. RSS is
 process-lifetime high-water, not an isolated peak for each run. Compare
 whole-app memory pressure and playback/chord-analysis behavior on the M3.
+
+For a strict comparison against Blaze 0.19.13, run the following from a
+checkout containing its release commit on macOS 26 with Metal. Point
+`STEM_MODELS` to the directory containing the staged MLX piano weights.
+
+```sh
+mkdir -p build/piano-comparison
+git show 83e952e05592c95089b98db1ba5ad3003a70bf93:music_studio/mlx_piano_model.py > build/piano-comparison/released.py
+python tools/benchmark_macos_piano.py --assets "$STEM_MODELS/mlx-piano" \
+  --baseline-model build/piano-comparison/released.py --batch-tokens 32768 \
+  --output build/piano-comparison/strict.json
+```
+
+The benchmark verifies the evaluator and weights by SHA-256. It compares
+every FP32 mask bit for bit, including warm-ups, then reports median inference
+times for two ABBA rounds, peak MLX allocation and swap snapshots. The strict
+mode skips the historical microbenchmarks. For a separate diagnostic run, add
+`--sample-gpu` to sample the device-wide GPU activity counter twice a second.
+Other apps contribute to this counter. Empty readings mean the counter was
+unavailable or inference ended before a sample. Sampling can affect timings.
+
+### Apple Silicon test build compared with 0.19.13
+
+The [macOS 26 comparison](https://github.com/Brooth-C/blaze/actions/runs/51071555164)
+used a 7 GiB Apple Paravirtual Metal device. Each version used the same
+32,768-token limit and original FP32 weights. All 20 predictions matched
+bit for bit on a fixed full-length input. Both WAV files also matched byte
+for byte on a separate synthetic 14-second stereo clip with two overlapping
+windows in Best quality mode.
+
+| Measurement | 0.19.13 | Metal test build |
+| --- | ---: | ---: |
+| Stereo PCM to both WAVs, one run each | 27.61 s | 26.94 s |
+| Warm inference per 20-second window, four timed runs each | 13.80 s median | 14.18 s median |
+| Range of those warm runs | 12.30–23.11 s | 13.00–16.82 s |
+| Highest active MLX allocation during timed predictions | 2,245 MiB | 2,224 MiB |
+
+The PCM test includes loading, spectral transforms, inference, reconstruction
+and writing both WAVs. It starts from decoded audio. The allocation figures
+exclude cached free buffers and other process memory. Both versions reported
+zero swap. The runner exposed no GPU activity counter. The variability and
+mixed timings leave the effect on sustained speed and physical M3 utilization
+open. The [packaged app check](https://github.com/Brooth-C/blaze/actions/runs/51065510631)
+confirmed two non-silent windows on MLX/Metal with all four fused kernels.
 
 For a model-only comparison against Blaze 0.19.10, use a checkout that
 includes its release commit and run the following on macOS 26 with Metal.

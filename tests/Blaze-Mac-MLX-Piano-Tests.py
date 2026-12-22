@@ -19,6 +19,14 @@ from music_studio.mlx_piano import MlxPianoSeparator
 
 
 class MlxTests(unittest.TestCase):
+    def test_buffer_reuse_respects_the_reported_working_set(self):
+        from music_studio.mlx_piano_model import _metal_cache_limit
+        mib = 1024**2
+        self.assertEqual(_metal_cache_limit({}), 256*mib)
+        for size, limit in ((None, 256), (4095, 256), (4096, 512), (16384, 512)):
+            info = {'max_recommended_working_set_size': size and size*mib}
+            self.assertEqual(_metal_cache_limit(info), limit*mib)
+
     def test_missing_gpu_memory_keeps_the_small_mac_batch_limit(self):
         from music_studio.mlx_piano_model import _metal_batch_tokens
         for info in ({}, {'memory_size': 0}, {'memory_size': 8 * 1024**3}, {'total_memory': 8 * 1024**3}):
@@ -252,24 +260,55 @@ class MlxTests(unittest.TestCase):
             model_factory.assert_called_once_with(assets/weights['file'])
             loaded.assert_not_called()
 
-    def test_cancellation_after_attention_submission_stops_before_feed_forward(self):
+    def test_cancellation_during_graph_setup_skips_the_whole_submission(self):
         model = PianoModel.__new__(PianoModel);model.mx = Mock()
         model.attention = Mock(return_value=np.ones(4))
-        model.norm = Mock()
+        model.feed_forward = Mock()
         with self.assertRaises(SeparationCancelled):
             model.transformer(np.ones(4), 'layer', Mock(side_effect=SeparationCancelled('cancelled')))
-        model.mx.async_eval.assert_called_once()
+        model.mx.async_eval.assert_not_called()
         model.mx.eval.assert_not_called()
-        model.norm.assert_not_called()
+        model.feed_forward.assert_not_called()
 
     def test_independent_batches_stop_before_submitting_more_work_when_cancelled(self):
         model=PianoModel.__new__(PianoModel);model.mx=Mock();model.batch_tokens=12
         model._transformer_block=Mock(return_value=np.zeros((3,4,256)))
-        check=Mock(side_effect=[None,SeparationCancelled('cancelled')])
+        cancel = threading.Event()
+        model.mx.async_eval.side_effect = lambda piece: cancel.set()
+
+        def check():
+            if cancel.is_set():
+                raise SeparationCancelled('cancelled')
+
         with self.assertRaises(SeparationCancelled):
             model.transformer(np.zeros((8,4,256)),'layer',check)
         model._transformer_block.assert_called_once()
+        model.mx.async_eval.assert_called_once()
         model.mx.concatenate.assert_not_called()
+
+    def test_cancellation_during_first_feed_forward_trace_prevents_dispatch(self):
+        model = PianoModel.__new__(PianoModel)
+        model.mx = Mock()
+        model.attention = lambda x, _: x
+        model.weights = dict.fromkeys('layer.1.net.' + name for name in
+                                      ('0.gamma', '1.weight', '1.bias', '4.weight', '4.bias'))
+        cancel = threading.Event()
+
+        def trace(x, *_):
+            cancel.set()
+            return x
+
+        def check():
+            if cancel.is_set():
+                raise SeparationCancelled('cancelled')
+
+        model.feed_forward = trace
+        for handoff in (True, False):
+            cancel.clear()
+            with self.assertRaises(SeparationCancelled):
+                model.transformer(np.ones((2, 4, 256)), 'layer', check, handoff=handoff)
+            model.mx.async_eval.assert_not_called()
+            model.mx.eval.assert_not_called()
 
     def test_one_batch_lookahead_drains_at_axis_boundary(self):
         model = PianoModel.__new__(PianoModel)
@@ -282,11 +321,11 @@ class MlxTests(unittest.TestCase):
         model.transformer(np.ones((5, 4, 256)), 'layer', lambda: None)
         calls = model.mx.method_calls
         self.assertEqual([c[0] for c in calls], [
-            'async_eval', 'async_eval', 'async_eval', 'eval',
-            'async_eval', 'async_eval', 'eval', 'concatenate', 'eval'])
-        self.assertIs(calls[3].args[0], calls[1].args[0])
-        self.assertIs(calls[6].args[0], calls[4].args[0])
-        self.assertIs(calls[8].args[0], model.mx.concatenate.return_value)
+            'async_eval', 'async_eval', 'eval', 'concatenate', 'async_eval', 'eval', 'eval'])
+        self.assertIs(calls[2].args[0], calls[0].args[0])
+        self.assertIs(calls[5].args[0], calls[1].args[0])
+        self.assertIs(calls[4].args[0], model.mx.concatenate.return_value)
+        self.assertIs(calls[6].args[0], model.mx.concatenate.return_value)
 
     def test_queue_frequency_attention_before_waiting_on_time_output(self):
         for budget in (0, 8):
@@ -307,6 +346,36 @@ class MlxTests(unittest.TestCase):
                 self.assertEqual([c[0] for c in model.mx.method_calls[:2]], ['async_eval', 'eval'])
                 self.assertIs(model.mx.method_calls[1].args[0], times)
                 np.testing.assert_array_equal(out, 4*x.swapaxes(0, 1))
+
+    def test_full_context_metal_submits_one_graph_per_batch_with_bounded_lookahead(self):
+        model = PianoModel.__new__(PianoModel)
+        model.mx = Mock()
+        model.batch_tokens = 32768
+        model.attention = lambda x, _: 0.
+        model.feed_forward = lambda x, *_: x
+        model.weights = dict.fromkeys('layer.1.net.' + name for name in
+                                      ('0.gamma', '1.weight', '1.bias', '4.weight', '4.bias'))
+        # The queue only needs the time and band axes, not the feature data.
+        model.mx.concatenate.side_effect = np.concatenate
+        x = np.zeros((1723, 62, 1), dtype=np.float32)
+        outstanding = [x]
+
+        def submit(value):
+            self.assertEqual(len(outstanding), 1)
+            outstanding.append(value)
+
+        def wait(value):
+            self.assertEqual(len(outstanding), 2)
+            self.assertIs(outstanding.pop(0), value)
+
+        model.mx.async_eval.side_effect = submit
+        model.mx.eval.side_effect = wait
+        for _ in range(24):
+            x = model.transformer(x.swapaxes(0, 1), 'layer', lambda: None, previous=x, handoff=True)
+        self.assertEqual(model.mx.async_eval.call_count, 96)
+        self.assertEqual(model.mx.eval.call_count, 96)
+        self.assertEqual(len(outstanding), 1)
+        self.assertIs(outstanding[0], x)
 
     def test_balanced_batches_never_add_passes_or_exceed_the_original_capacity(self):
         from music_studio.mlx_piano_model import _batch_width
@@ -679,7 +748,7 @@ class MlxTests(unittest.TestCase):
                 x, gamma = inputs
                 self.assertIs(gamma, model.weights[key])
                 self.assertEqual(grid, (32, x.shape[1], x.shape[0]))
-                self.assertEqual(threadgroup, (32, 1, 1))
+                self.assertEqual(threadgroup, (32, 4, 1))
                 self.assertEqual(output_shapes, [x.shape])
                 self.assertEqual(output_dtypes, [mx.float32])
                 rows = np.asarray(x)
@@ -709,7 +778,7 @@ class MlxTests(unittest.TestCase):
             def kernel(*, inputs, grid, threadgroup, output_shapes, output_dtypes):
                 x, update, gamma = inputs
                 self.assertEqual(grid, (32, x.shape[1], x.shape[0]))
-                self.assertEqual(threadgroup, (32, 1, 1))
+                self.assertEqual(threadgroup, (32, 4, 1))
                 self.assertEqual(output_shapes, [x.shape, x.shape])
                 self.assertEqual(output_dtypes, [mx.float32, mx.float32])
                 y = x + update

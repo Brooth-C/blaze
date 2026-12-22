@@ -4,8 +4,10 @@ Chord preprocessing and neural inference use different execution paths. The
 baseline CQT graph mixes FP32 resampling with FP64 spectral arithmetic. Running
 it through Core ML adds compilation and partition transfers while much of its
 arithmetic still executes on CPU. `ModelBundle` therefore uses the CPU runtime
-for this preprocessing graph. BTC, the structured ensemble, and Beat This!
-retain their existing Core ML GPU settings on Apple Silicon.
+for this preprocessing graph. BTC and the structured ensemble use GPU-capable
+Core ML on Apple Silicon. Beat This! runs separately on CPU by default after
+[macOS 26 timing tests](https://github.com/Brooth-C/blaze/actions/runs/48985931122).
+Advanced settings offers Core ML for rhythm analysis.
 
 The original weights, FP32 neural inputs, FP64 CQT output, attention context,
 overlap, normalization, vocabulary and decoder remain unchanged. Existing
