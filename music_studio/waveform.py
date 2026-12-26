@@ -82,7 +82,10 @@ def _preview_chords(stereo, check):
         runner_up = np.partition(scores, -2, axis=1)[:, -2]
         # Require all three tones, separation from the next chord, and
         # agreement in adjacent frames. Ambiguous passages stay blank.
-        confident = ((np.max(np.abs(chunk), axis=1) > 1e-4) & (winner > .62) &
+        # The FFT also hears adjacent frames. Require sound inside this
+        # interval to avoid extending a chord across a rest.
+        middle = chunk[:, width//2-hop//4:width//2+hop//4]
+        confident = ((np.max(np.abs(middle), axis=1) > 1e-4) & (winner > .62) &
                      (winner-runner_up > .08) &
                      (support[np.arange(len(chunk)), best].min(axis=1) > .09))
         labels.extend(np.where(confident, best, -1).tolist())
