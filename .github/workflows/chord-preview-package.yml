@@ -1,0 +1,137 @@
+name: Practice chord finder test build
+on:
+  push:
+    branches: ['check/chord-preview-app']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  app:
+    name: Mac app / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: '3.12.10'
+      - name: Install pinned desktop dependencies
+        run: python -m pip install numpy==1.26.4 onnxruntime==1.31.0 mlx==0.32.3 mlx-metal==0.32.3 pywebview==6.1 pyobjc-core==12.2.2 pyobjc-framework-Cocoa==12.2.2 pyobjc-framework-WebKit==12.2.2 pyinstaller==6.16.0 Pillow==11.3.0 rich==14.2.0 ruff==0.14.0 cryptography==46.0.3 yt-dlp==2026.12.12 yt-dlp-ejs==0.9.0
+      - name: Stage verified Sparkle
+        run: python tools/macos_sparkle.py --output build/mac-sparkle
+      - name: Compile and verify the native chord decoder
+        env:
+          BLAZE_REQUIRE_NATIVE_CHORDS: '1'
+        run: |
+          python -c 'from tools.build_macos_studio import build_chord_decoder; build_chord_decoder()'
+          python tests/Blaze-Native-Chords-Tests.py
+      - name: Source and platform checks
+        run: |
+          python -m ruff check --select F,E9 music_studio tools/build_macos_studio.py tools/build_macos_downloader.py tools/stage_macos_studio.py tools/macos_sparkle.py tools/macos_update_feed.py tools/macos_decoder/*.py tests/Blaze-Mac-*-Tests.py tests/Blaze-Native-Chords-Tests.py tests/Blaze-Mac-Updater-Native.py
+          python tests/Blaze-Mac-Updater-Tests.py
+          python tests/Blaze-Mac-Runtime-Tests.py
+          python tests/Blaze-Mac-Presentation-Tests.py
+          python tests/Blaze-Desktop-Discovery-Tests.py
+          python tests/Blaze-Mac-Chrome-Tests.py
+          python tests/Blaze-Mac-Waveform-Tests.py
+          python tests/Blaze-Mac-Stem-Tests.py
+          python tests/Blaze-Mac-Stem-Jobs-Tests.py
+          python tests/Blaze-Mac-Practice-Tests.py
+          python tests/Blaze-Mac-Practice-Audio-Tests.py
+          python tests/Blaze-Mac-Analysis-Jobs-Tests.py
+          python tests/Blaze-Chords-First-Tests.py
+          python tests/Blaze-Chords-First-Jobs-Tests.py
+          python tests/Blaze-Decoder-Layout-Tests.py
+          python tests/Blaze-Analysis-Lazy-Tests.py
+          python tests/Blaze-LV-Projection-Tests.py
+          python tests/Blaze-Model-Candidates-Tests.py
+          python tests/Blaze-Mac-Stem-Runtime-Tests.py
+          python tests/Blaze-Mac-Rhythm-Tests.py
+          python tests/Blaze-Mac-Chord-Frontend-Tests.py
+          python tests/Blaze-Mac-Native-Piano-Tests.py
+          python tests/Blaze-Mac-MLX-Piano-Tests.py
+          python tests/Blaze-Mac-Piano-Tests.py
+          python tests/Blaze-Mac-Roformer-Tests.py
+          python tests/Blaze-Mac-Instruments-Tests.py
+          python tests/Blaze-Meter-Tests.py
+          python tests/Blaze-Chord-Evidence-Tests.py
+          python tests/Blaze-Sequence-Tests.py
+          node tests/Blaze-Live-Flow-Tests.cjs
+          node tests/Blaze-Timeline-Cells-Tests.cjs
+          node tests/Blaze-Practice-Guide-Tests.cjs
+      - uses: actions/cache/restore@v6.1.0
+        id: tools-cache
+        with:
+          path: build/mac-assets
+          key: blaze-mac-tools-minimal-${{ matrix.arch }}-73bfa1bc-node2220-ytdlp20261212-ejs090-notices3
+      - uses: actions/cache@v6.1.0
+        with:
+          path: build/mac-assets/stem-models
+          key: blaze-mac-stems-native-piano-v1-full-fp32
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          run-id: 50703042778
+          github-token: ${{ github.token }}
+          name: Blaze-Native-Piano-fp32
+          path: build/mac-assets/stem-models/native-piano
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          run-id: 50703042778
+          github-token: ${{ github.token }}
+          name: Blaze-MLX-Piano-fp32
+          path: build/mac-assets/stem-models/mlx-piano
+      - name: Stage pinned model and downloader assets
+        run: python tools/stage_macos_studio.py --work build/mac-assets --arch ${{ matrix.arch }}
+      - uses: actions/cache/restore@v6.1.0
+        id: decoder-cache
+        with:
+          path: |
+            tools/macos_decoder/downloads
+            tools/macos_decoder/output
+          key: blaze-mac-lgpl-${{ matrix.arch }}-${{ hashFiles('tools/macos_decoder/*.py', 'tools/macos_decoder/*.sh', 'tools/macos_decoder/*.json') }}
+      - name: Build verified LGPL media tools
+        run: |
+          if [ ! -f tools/macos_decoder/output/decoder-manifest.json ]; then
+            python tools/macos_decoder/fetch_sources.py
+            bash tools/macos_decoder/build.sh
+            python tools/macos_decoder/package_sources.py
+          fi
+      - name: Check Metal before packaging
+        run: python -c 'import mlx.core as mx; assert mx.metal.is_available(); print(mx.device_info(mx.gpu))'
+      - name: Build minimal separate downloader
+        run: python tools/build_macos_downloader.py --arch ${{ matrix.arch }} --output build/mac-assets/bin --work build/mac-downloader --notices build/mac-assets/notices
+      - name: Build Blaze.app
+        run: |
+          python tools/build_macos_studio.py --arch ${{ matrix.arch }} --version 0.19.13 \
+            --ffmpeg tools/macos_decoder/output/bin/ffmpeg --ffprobe tools/macos_decoder/output/bin/ffprobe \
+            --decoder-materials tools/macos_decoder/output --ytdlp build/mac-assets/bin/yt-dlp \
+            --node build/mac-assets/bin/node --external-notices build/mac-assets/notices --sparkle build/mac-sparkle --python-license build/mac-assets/notices/Python-LICENSE.txt --python-license-version 3.12.10 --output dist --work build/mac-bundle
+      - name: Verify the native app and rendered Cocoa interface
+        run: |
+          export BLAZE_PIANO_BACKEND=mlx
+          python tests/Blaze-Mac-Package-Tests.py --app dist/Blaze.app --work build/mac-tests --arch ${{ matrix.arch }}
+        # Validate compiled MLX inside the bundle as well as in the profile job.
+        env:
+          BLAZE_STEM_BACKEND: cpu
+      - name: Record checksum
+        run: shasum -a 256 dist/Blaze-Mac-arm64.zip
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Blaze-Mac-Chord-Test-${{ matrix.arch }}
+          path: dist/Blaze-Mac-${{ matrix.arch }}.zip
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: Blaze-Mac-checks-${{ matrix.arch }}
+          path: |
+            build/mac-tests/*.json
+            build/mac-tests/*.png
+            build/mac-tests/ui-smoke-data/desktop.log
+            build/rhythm-coreml/
+            tools/macos_decoder/logs/
