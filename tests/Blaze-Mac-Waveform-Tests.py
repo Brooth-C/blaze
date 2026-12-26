@@ -64,8 +64,8 @@ class PreviewTests(unittest.TestCase):
         stereo = np.column_stack((audio, audio))
         events = _preview_chords(stereo, lambda: None)
         self.assertEqual([event['chord'] for event in events], ['A:min', 'A:min'])
-        self.assertLess(events[0]['end'], 4)
-        self.assertGreater(events[1]['start'], 5)
+        self.assertEqual(events[0]['end'], 3)
+        self.assertEqual(events[1]['start'], 6)
 
         def stop():
             raise StaleWaveform('changed')
