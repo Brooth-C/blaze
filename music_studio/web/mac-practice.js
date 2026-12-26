@@ -263,7 +263,14 @@
   const live=state.practiceGuide;
   const sameAnalysis=live?.analysis_id&&live.analysis_id===recordingGuide?.analysisId;
   const guide=state.selected==='source'&&sameAnalysis?live:recordingGuide||live;
-  const candidate=guide?.chords?.length?guide.chords:state.practiceChords?.length?state.practiceChords:state.chords||[];
+  // Keep waveform estimates local to this view. They are never an editable,
+  // saved or exportable analysis, and never replace an existing guide.
+  const known=guide?.chords?.length?guide.chords:state.practiceChords?.length?state.practiceChords:state.chords||[];
+  const recognizing=state.analysisStarting||(state.analysisBusy&&state.analysisTask?.phase==='chords'&&
+   state.analysisTask.sourceRevision===sourceRevision);
+  const sketch=!known.length&&recognizing&&state.selected==='source'&&
+   state.peaks?.sourceRevision===sourceRevision&&state.peaks.chordPreview?.length>0;
+  const candidate=sketch?state.peaks.chordPreview:known;
   const beats=guide?.beats||noBeats;
   if(candidate!==lastGuide||beats!==lastGuideBeats||guideMode!==lastGuideMode){lastGuide=candidate;lastGuideBeats=beats;lastGuideMode=guideMode;guideBeats=beats;events=BlazePracticeGuide.build(candidate,{mode:guideMode,beats});}
   for(const mode of ['piano','detected']){attr($('guide-'+mode),'aria-pressed',String(mode===guideMode));prop($('guide-'+mode),'disabled',!events.length);}
@@ -279,13 +286,13 @@
   const findingRhythm=state.analysisBusy&&matchingTask&&task?.phase==='rhythm'&&task.chordsReady&&events.length;
   const provisional=guide?.analysis_stage==='chords';
   const readyMessage=provisional?(guide.rhythm_status==='failed'?'Chords ready · Rhythm unavailable':guide.rhythm_status==='cancelled'?'Chords ready · Rhythm stopped':'Chords ready · Timing not refined'):'';
-  text($('chord-help'),findingRhythm?'Chords ready · Finding rhythm…':state.analysisBusy?'Analysing '+(task?.sourceName||'your recording')+'…':events.length?readyMessage:'Analyse to see the chords.');
-  prop($('chord-help'),'title',provisional?'Chord timing will be refined when rhythm analysis finishes.':'');
+  text($('chord-help'),sketch?'Preview · Checking chords…':findingRhythm?'Chords ready · Finding rhythm…':state.analysisBusy?'Analysing '+(task?.sourceName||'your recording')+'…':events.length?readyMessage:'Analyse to see the chords.');
+  prop($('chord-help'),'title',sketch?'Estimated major and minor chords. The full guide will replace this preview.':provisional?'Chord timing will be refined when rhythm analysis finishes.':'');
   const analysingThisSong=!!state.analysisBusy&&task?.sourceRevision===sourceRevision;
   prop($('analysis-progress'),'hidden',!analysingThisSong);
   attr($('analysis-progress'),'aria-label',findingRhythm?'Finding rhythm. Chords are ready.':'Analysing chords');
   attr($('analysis-progress'),'data-phase',findingRhythm?'rhythm':'chords');
-  attr(chordSection,'data-analysis-stage',provisional?'chords':'complete');
+  attr(chordSection,'data-analysis-stage',sketch?'preview':provisional?'chords':'complete');
   text($('analyze'),findingRhythm?'Stop rhythm':state.analysisBusy?'Cancel analysis':events.length?'Analyse again':'Analyse chords');prop($('analyze'),'disabled',!hasSong());
  }
  function drawWave(){

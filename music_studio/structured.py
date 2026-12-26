@@ -3,6 +3,8 @@
 Weights are from Music X Lab's released five-fold ensemble. Only local,
 checksum-verified ONNX files are used. Acoustic support is not calibrated.
 """
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 import hashlib,json,tempfile
 import os
@@ -135,10 +137,17 @@ class StructuredRecognizer:
         self.manifest=json.loads((self.directory/'structured_manifest.json').read_text(encoding='utf-8'))
         if self.manifest.get('schema_version')!=1 or self.manifest.get('feature_size')!=252 or len(self.manifest['models'])!=5:
             raise ValueError('Invalid structured chord model bundle.')
-        options=ort.SessionOptions();options.intra_op_num_threads=2;options.inter_op_num_threads=1
-        options.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL;ort.disable_telemetry_events()
+        ort.disable_telemetry_events()
         self.runtime=StemRuntime()
-        self.networks=[VerifiedSession(self.directory,a,self.runtime,options,100*1024**2) for a in self.manifest['models']]
+        self.networks=[]
+        for asset in self.manifest['models']:
+            # Session setup mutates provider options. Never share them across workers.
+            options=ort.SessionOptions()
+            options.intra_op_num_threads=2
+            options.inter_op_num_threads=1
+            options.execution_mode=ort.ExecutionMode.ORT_SEQUENTIAL
+            self.networks.append(VerifiedSession(self.directory,asset,self.runtime,options,100*1024**2))
+        self.parallel_folds = self.runtime.backend == 'coreml' and not self.runtime.profile
         self._asset(self.manifest['frontend'])
         self.frontend=PortableLVFrontend(self.directory/self.manifest['frontend']['file'])
         self.labels=[a['label'] for a in self.manifest['labels']]
@@ -181,7 +190,7 @@ class StructuredRecognizer:
         except BaseException:del pcm;raise
 
     def predict_features(self,features,check=lambda:None,progress=lambda message:None):
-        """Run one ensemble model at a time, preserving per-context sums."""
+        """Run bounded groups of ensemble models, preserving per-context sums."""
         size=len(features);outputs=None;weights=np.zeros(size,dtype=np.float32)
         check()
         # The frontend crops 252 columns from a 288-column matrix. Pack a
@@ -196,24 +205,43 @@ class StructuredRecognizer:
             contexts.append((start,end))
             if end==size:break
         averages=[None]*len(contexts)
-        for model_index,net in enumerate(self.networks):
-            try:
-                for index,(start,end) in enumerate(contexts):
-                    check()
-                    value=np.ascontiguousarray(features[start:end][None],dtype=np.float32)
-                    raw=net.run(None,{'features':value})
-                    probs=[]
-                    for head in raw:
-                        head=head-head.max(axis=1,keepdims=True);np.exp(head,out=head);head/=head.sum(axis=1,keepdims=True);probs.append(head)
-                    if averages[index] is None:averages[index]=probs
-                    else:
-                        for total,head in zip(averages[index],probs):total+=head
-                    progress(f'Advanced chord ensemble · model {model_index+1} / {len(self.networks)} · {end*512/22050:.1f} seconds analysed')
-            finally:
-                # Release this model's GPU/CPU arena before loading the next.
-                # Retaining all five sessions competes with MLX separation on
-                # Macs with shared memory, although only one session is active.
-                net.close()
+        # Pair independent networks on Apple Silicon. Each sees exactly the
+        # original contexts, and reductions always occur in model order.
+        paired = getattr(self, 'parallel_folds', False)
+        width = 2 if paired else 1
+        with (ThreadPoolExecutor(max_workers=1, thread_name_prefix='chord-fold')
+              if paired else nullcontext()) as worker:
+            for first in range(0, len(self.networks), width):
+                group = self.networks[first:first+width]
+                pending = None
+                try:
+                    for index, (start, end) in enumerate(contexts):
+                        check()
+                        value = np.ascontiguousarray(features[start:end][None], dtype=np.float32)
+                        if len(group) == 2:
+                            pending = worker.submit(group[1].run, None, {'features': value})
+                        for offset, net in enumerate(group):
+                            raw = net.run(None, {'features': value}) if offset == 0 else pending.result()
+                            check()
+                            probs = []
+                            for head in raw:
+                                head = head - head.max(axis=1, keepdims=True)
+                                np.exp(head, out=head)
+                                head /= head.sum(axis=1, keepdims=True)
+                                probs.append(head)
+                            if averages[index] is None:
+                                averages[index] = probs
+                            else:
+                                for total, head in zip(averages[index], probs):
+                                    total += head
+                        progress(f'Advanced chord ensemble · model {first+len(group)} / {len(self.networks)} · {end*512/22050:.1f} seconds analysed')
+                finally:
+                    # On cancellation or another fold's failure the worker can
+                    # still own the ONNX session. Drain it before closing either.
+                    if pending is not None and not pending.cancel():
+                        pending.exception()
+                    for net in group:
+                        net.close()
         for (start,end),average in zip(contexts,averages):
             check()
             for head in average:head/=len(self.networks)

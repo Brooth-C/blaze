@@ -15,7 +15,7 @@ import music_studio.server as module
 from music_studio.stem_jobs import StemJobs
 root=Path(sys.argv[1]);source=root/'Practice song.wav';rate=24000
 samples=np.arange(rate*30)/rate
-audio=(np.sin(samples*2*math.pi*330)*6000).astype('<i2')
+audio=(sum(np.sin(samples*2*math.pi*f) for f in (174.6141,220.,261.6256))*6000).astype('<i2')
 with wave.open(str(source),'wb') as out:
     out.setparams((1,2,rate,0,'NONE','not compressed'));out.writeframes(audio.tobytes())
 studio=module.Studio(root/'state',shutil.which('ffmpeg') or 'ffmpeg',source)
@@ -152,12 +152,25 @@ async function preview(){
    window.analysisChanges.push(window.BlazeMacStudio.viewState().analysisBusy);
   });
  });
- await page.locator('#practice-analyze').click();
+ await page.evaluate(()=>{
+  const button=document.getElementById('practice-analyze'),label=document.querySelector('#practice-current-chord strong');
+  const observer=new MutationObserver(()=>{
+   if(label.textContent==='F'){window.previewMs=performance.now()-start;observer.disconnect();}
+  });
+  observer.observe(label,{subtree:true,childList:true});
+  const start=performance.now();button.click();
+ });
  await page.waitForFunction(()=>document.getElementById('practice-analyze').textContent==='Cancel analysis');
+ await page.waitForFunction(()=>Number.isFinite(window.previewMs));
+ console.log('Click to first waveform preview (ms)',await page.evaluate(()=>window.previewMs));
+ assert.equal(await page.locator('#practice-chord-help').textContent(),'Preview · Checking chords…');
+ assert.equal((await api('/api/state')).result,null);
+ assert.equal(await page.evaluate(()=>window.BlazeMacStudio.snapshot().guideReady),false);
  assert.equal(await page.locator('#practice-analysis-progress').isVisible(),true);
  await page.locator('#practice-analyze').click();
  await page.waitForFunction(()=>!window.BlazeMacStudio.viewState().analysisBusy&&document.getElementById('practice-analysis-progress').hidden);
  assert.deepEqual(await page.evaluate(()=>window.analysisChanges),[true,false]);
+ assert.equal(await page.locator('#practice-current-chord strong').textContent(),'—');
  await page.locator('#practice-play').click();await page.waitForFunction(()=>!document.getElementById('media').paused);
  const pendingState=page.waitForRequest(request=>new URL(request.url()).searchParams.has('afterAnalysis'));
  await page.locator('#practice-analyze').click();

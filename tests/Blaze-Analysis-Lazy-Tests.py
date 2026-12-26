@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -385,10 +386,12 @@ class LazyTests(unittest.TestCase):
         for count in (31,1292,1293,2600,6460):
             features=np.zeros((count,252),np.float32)
             expected=reference_predict_features(engine,features)
-            actual=engine.predict_features(features)
-            for got,want in zip(actual,expected):
-                self.assertEqual(got.dtype,want.dtype)
-                self.assertEqual(got.tobytes(),want.tobytes())
+            for paired in (False, True):
+                engine.parallel_folds = paired
+                actual=engine.predict_features(features)
+                for got,want in zip(actual,expected):
+                    self.assertEqual(got.dtype,want.dtype)
+                    self.assertEqual(got.tobytes(),want.tobytes())
         for fold,original in zip(logits,saved):
             for head,prior in zip(fold,original):np.testing.assert_array_equal(head,prior)
 
@@ -441,6 +444,38 @@ class LazyTests(unittest.TestCase):
             with self.assertRaises(type(failure)):
                 engine.predict_features(np.zeros((2600,252),np.float32))
             self.assertEqual(active,set())
+
+    def test_paired_models_overlap_and_drain_before_session_cleanup(self):
+        from music_studio.structured import StructuredRecognizer
+        for failed in (None, 0, 1):
+            with self.subTest(failed=failed):
+                engine = StructuredRecognizer.__new__(StructuredRecognizer)
+                engine.parallel_folds = True
+                barrier = threading.Barrier(2, timeout=5)
+                completed, closed = set(), set()
+
+                def run(index):
+                    barrier.wait()
+                    try:
+                        if index == failed:
+                            raise AnalysisCancelled()
+                        return [np.zeros((31, 3), np.float32)]
+                    finally:
+                        completed.add(index)
+
+                def close(index):
+                    self.assertEqual(completed, {0, 1})
+                    closed.add(index)
+
+                engine.networks = [Mock(run=Mock(side_effect=lambda *_, i=i: run(i)),
+                                        close=Mock(side_effect=lambda i=i: close(i))) for i in range(2)]
+                features = np.zeros((31, 252), np.float32)
+                if failed is None:
+                    engine.predict_features(features)
+                else:
+                    with self.assertRaises(AnalysisCancelled):
+                        engine.predict_features(features)
+                self.assertEqual(closed, {0, 1})
 
     def test_ensemble_reuses_packed_cropped_features_across_models(self):
         from music_studio.structured import StructuredRecognizer

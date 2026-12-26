@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 import wave
+import math
 
 import numpy as np
 
@@ -30,6 +31,47 @@ def recording(path, amplitude=.5):
     with wave.open(str(path), 'wb') as stream:
         stream.setparams((2, 2, rate, 0, 'NONE', 'not compressed'))
         stream.writeframes(np.asarray(samples * 32767, dtype='<i2').tobytes())
+
+
+class PreviewTests(unittest.TestCase):
+    def test_preview_identifies_all_transpositions_and_rejects_ambiguous_audio(self):
+        from music_studio.chords import ROOTS
+        from music_studio.waveform import DECODE_RATE, _preview_chords
+        time = np.arange(DECODE_RATE*2) / DECODE_RATE
+
+        def tones(notes):
+            return sum(.15*np.sin(2*math.pi*440*2**((note-69)/12)*time) for note in notes)
+
+        def preview(signal):
+            return _preview_chords(np.column_stack((signal, signal)), lambda: None)
+
+        for pitch, name in enumerate(ROOTS):
+            for third, quality in ((3, 'min'), (4, 'maj')):
+                root = 48 + pitch
+                signal = tones([root, root+third, root+7])
+                self.assertEqual(preview(signal), [{'start': 0, 'end': 2, 'chord': name+':'+quality}])
+        for signal in (np.zeros_like(time), tones([60]), tones([60,67]),
+                       tones([60,64,67])*1e-6, np.random.default_rng(50).normal(size=len(time))):
+            self.assertEqual(preview(signal), [])
+        self.assertEqual(preview(time[:100]), [])
+        self.assertEqual(_preview_chords(np.broadcast_to(0., (601*DECODE_RATE, 2)), lambda: None), [])
+
+    def test_preview_does_not_bridge_silence_and_honors_cancellation(self):
+        from music_studio.waveform import DECODE_RATE, _preview_chords
+        time = np.arange(3*DECODE_RATE)/DECODE_RATE
+        tones = sum(.1*np.sin(2*math.pi*freq*time) for freq in (220,261.6256,329.6276))
+        audio = np.concatenate((tones, np.zeros_like(tones), tones))
+        stereo = np.column_stack((audio, audio))
+        events = _preview_chords(stereo, lambda: None)
+        self.assertEqual([event['chord'] for event in events], ['A:min', 'A:min'])
+        self.assertLess(events[0]['end'], 4)
+        self.assertGreater(events[1]['start'], 5)
+
+        def stop():
+            raise StaleWaveform('changed')
+
+        with self.assertRaises(StaleWaveform):
+            _preview_chords(stereo, stop)
 
 
 @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg required')
@@ -60,6 +102,21 @@ class WaveformTests(unittest.TestCase):
         self.assertAlmostEqual(float(peaks[0].max()), .5, places=3)
         self.assertAlmostEqual(float(peaks[1].max()), .25, places=3)
         self.assertFalse(np.array_equal(peaks[0], peaks[1]))
+
+    def test_batched_waveform_keeps_original_bin_edges_and_sample_rounding(self):
+        # Neither the number of frames nor the final read divides evenly.
+        samples = np.random.default_rng(215).integers(-31000, 31000, size=(45041, 2), dtype=np.int16)
+        with wave.open(str(self.source), 'wb') as stream:
+            stream.setparams((2, 2, 4000, len(samples), 'NONE', 'not compressed'))
+            stream.writeframes(samples.astype('<i2').tobytes())
+        actual = self.waveforms.get(self.source)
+        expected = [[], []]
+        for i in range(8192):
+            part = samples[i*len(samples)//8192:(i+1)*len(samples)//8192]
+            for channel in range(2):
+                expected[channel].append([round(float(limit)/32768, 6)
+                                          for limit in (part[:, channel].min(), part[:, channel].max())])
+        np.testing.assert_array_equal(actual['peaks'], expected)
 
     def test_replacing_source_invalidates_cached_samples(self):
         first = self.waveforms.get(self.source)

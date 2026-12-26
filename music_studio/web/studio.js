@@ -130,11 +130,11 @@ async function refresh(afterAnalysis){
 }
 async function importFile(file){if(!file||analysisBlocksSelection()||importing)return;window.BlazeDesktop?.cancelPreparation();try{importing=true;$('import').disabled=true;$('error').hidden=true;$('status').textContent='Reading your file into the local workspace…';media.pause();media.removeAttribute('src');media.load();const response=await fetch('/api/import',{method:'POST',headers:{'X-Blaze-Token':token,'X-File-Name':encodeURIComponent(file.name)},body:file});const answer=await response.json();if(!response.ok)throw Error(answer.error);sourceName='';lastResultId='';applyResult(null);await refresh();}catch(error){failure(error);}finally{importing=false;$('import').value='';$('import').disabled=analysisBlocksSelection();}}
 $('import').onchange=event=>importFile(event.target.files[0]);
-let analysisRequested=false;
+let analysisRequested=false,analysisRequestRevision;
 $('analyze').onclick=async()=>{
     if(busy||analysisRequested||!sourceName)return;
     const model=$('model').value,revision=sourceRevision;
-    analysisRequested=true;
+    analysisRequested=true;analysisRequestRevision=revision;
     $('analyze').disabled=true;
     try{
         $('error').hidden=true;
@@ -145,7 +145,8 @@ $('analyze').onclick=async()=>{
     }catch(error){
         if(revision===sourceRevision)failure(error);
     }finally{
-        analysisRequested=false;
+        analysisRequested=false;analysisRequestRevision=undefined;
+        if(macPresentation&&!busy)window.dispatchEvent(new Event('blaze-mac-practice-state-changed'));
         $('analyze').disabled=busy||!sourceName;
     }
 };

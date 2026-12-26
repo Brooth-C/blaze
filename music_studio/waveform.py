@@ -44,6 +44,63 @@ def source_format(source):
     return {}
 
 
+def _preview_chords(stereo, check):
+    """Conservative, display-only triads from the waveform's existing 4 kHz PCM."""
+    from .chords import ROOTS
+    # Never store this sketch as an analysis. It has no rhythm, key, extensions
+    # or model confidence. Skip long recordings to bound work on the open path.
+    hop, width = DECODE_RATE // 4, 2048
+    if len(stereo) < width or len(stereo) > DECODE_RATE * 600:
+        return []
+    signal = np.add(stereo[:, 0], stereo[:, 1], dtype=np.float64)
+    signal *= .5
+    padded = np.pad(signal, (width//2-hop//2, width//2+hop//2))
+    frames = np.lib.stride_tricks.sliding_window_view(padded, width)[::hop]
+    frames = frames[:(len(signal)+hop-1)//hop]
+    window = np.hanning(width)
+    triads = (np.arange(12)[:, None, None] + np.array([[0, 4, 7], [0, 3, 7]])) % 12
+    triads = triads.reshape(24, 3)
+    labels = []
+    for start in range(0, len(frames), 96):
+        check()
+        chunk = frames[start:start+96]
+        magnitude = np.abs(np.fft.rfft(chunk * window, axis=1))
+        # Assign local peaks to pitch classes with sub-bin interpolation.
+        left, mid, right = magnitude[:, 35:614], magnitude[:, 36:615], magnitude[:, 37:616]
+        rows, bins = np.nonzero((mid > left) & (mid >= right) &
+                                (mid > .08 * mid.max(axis=1, keepdims=True)))
+        a, b, c = left[rows, bins], mid[rows, bins], right[rows, bins]
+        hz = (bins + 36 + .5 * (a-c)/(a-2*b+c)) * (DECODE_RATE/width)
+        pitch = np.rint(69 + 12*np.log2(hz/440)).astype(int) % 12
+        chroma = np.zeros((len(chunk), 12))
+        np.maximum.at(chroma, (rows, pitch), b)
+        chroma /= np.maximum(chroma.sum(axis=1, keepdims=True), 1e-10)
+        support = chroma[:, triads]
+        scores = support.sum(axis=2)
+        best = scores.argmax(axis=1)
+        winner = scores[np.arange(len(chunk)), best]
+        runner_up = np.partition(scores, -2, axis=1)[:, -2]
+        # Require all three tones, separation from the next chord, and
+        # agreement in adjacent frames. Ambiguous passages stay blank.
+        confident = ((np.max(np.abs(chunk), axis=1) > 1e-4) & (winner > .62) &
+                     (winner-runner_up > .08) &
+                     (support[np.arange(len(chunk)), best].min(axis=1) > .09))
+        labels.extend(np.where(confident, best, -1).tolist())
+
+    events = []
+    first = 0
+    for end in range(1, len(labels)+1):
+        label = labels[first]
+        if end < len(labels) and labels[end] == label:
+            continue
+        if label >= 0 and end-first >= 2:
+            events.append({'start': first*hop / DECODE_RATE,
+                           'end': min(len(signal), end*hop) / DECODE_RATE,
+                           'chord': ROOTS[label//2] + (':min' if label % 2 else ':maj')})
+        first = end
+    return events
+
+
 class StaleWaveform(ValueError):
     """The selected recording or separation changed while preparing its view."""
 
@@ -181,17 +238,24 @@ class Waveforms:
             if frames > MAX_SECONDS * DECODE_RATE:
                 raise ValueError('Choose a recording up to two hours long.')
             count = min(MAX_PEAKS, frames)
-            peaks = [[], []]
-            decoded.seek(0)
-            for index in range(count):
-                self._check(valid)
-                start = index * frames // count
-                end = (index + 1) * frames // count
-                block = np.frombuffer(decoded.read((end - start) * 8), dtype='<f4').reshape(-1, 2)
-                if not len(block) or not np.isfinite(block).all():
-                    raise ValueError('This recording contains invalid audio samples.')
-                minimum, maximum = block.min(axis=0), block.max(axis=0)
-                for channel in range(2):
-                    peaks[channel].append([round(float(minimum[channel]), 6), round(float(maximum[channel]), 6)])
+            # Reduce hundreds of envelope bins per call instead of reading
+            # the temporary file 8,192 times. Keep identical bin boundaries.
+            samples = np.memmap(decoded, mode='r', dtype='<f4', shape=(frames, 2))
+            try:
+                peaks = np.empty((2, count, 2), dtype=np.float64)
+                boundaries = np.arange(count+1, dtype=np.int64)*frames//count
+                for i in range(0, count, 256):
+                    self._check(valid)
+                    stop = min(count, i+256)
+                    block = samples[boundaries[i]:boundaries[stop]]
+                    if not np.isfinite(block).all():
+                        raise ValueError('This recording contains invalid audio samples.')
+                    starts = boundaries[i:stop]-boundaries[i]
+                    peaks[:, i:stop, 0] = np.minimum.reduceat(block, starts, axis=0).T
+                    peaks[:, i:stop, 1] = np.maximum.reduceat(block, starts, axis=0).T
+                del block
+                preview = _preview_chords(samples, lambda: self._check(valid))
+            finally:
+                del samples
             return dict(source_format(source), duration=frames / DECODE_RATE, decodeRate=DECODE_RATE,
-                        channels=2, peaks=peaks)
+                        channels=2, peaks=np.round(peaks, 6).tolist(), chordPreview=preview)
