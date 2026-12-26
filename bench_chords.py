@@ -22,12 +22,12 @@ with tempfile.TemporaryDirectory() as tmp:
     s=Studio(tmp,ffmpeg,source,models)
     s.presentation='mac'
     preview=[]
-    real=s.store.apply_corrections
-    def capture(value):
+    real=s.remember_analysis
+    def capture(key,value):
         if value.get('analysis_stage')=='chords':
             preview.append(canonical(value))
-        return real(value)
-    s.store.apply_corrections=capture
+        return real(key,value)
+    s.remember_analysis=capture
     s.analyze('powerful')
     s.worker.join(500)
     assert s.state['analysisTask']['status']=='done',s.state['analysisTask']
