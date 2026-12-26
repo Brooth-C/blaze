@@ -3,13 +3,21 @@ from pathlib import Path
 root=Path.cwd()
 sys.path.insert(0,str(root if sys.argv[1]=='new' else root/'baseline'))
 from music_studio.server import Studio
-from music_studio.structured import StructuredRecognizer
+from music_studio.stem_runtime import StemRuntime
+from music_studio.waveform import Waveforms
+init=StemRuntime.__init__
+def configure(self,backend=None,cache=None,profile=None):
+    init(self,backend=backend,cache=root/'build'/('cache-'+sys.argv[1]),profile=profile)
+StemRuntime.__init__=configure
 ffmpeg=str(root/'tools/macos_decoder/output/bin/ffmpeg')
 source=root/'build/chord-pipeline/Benchmark session.wav'
 models=source.parent/'models'
 def canonical(r):
     return {k:v for k,v in r.items() if k!='analysis_seconds'}
 with tempfile.TemporaryDirectory() as tmp:
+    t=time.perf_counter()
+    w=Waveforms(ffmpeg).get(source)
+    print('WAVE',sys.argv[1],time.perf_counter()-t,len(w.get('chordPreview',[])))
     before=time.perf_counter()
     s=Studio(tmp,ffmpeg,source,models)
     s.presentation='mac'

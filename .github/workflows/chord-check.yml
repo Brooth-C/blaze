@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - uses: actions/setup-python@v7.0.0
         with:
           python-version: '3.12.10'
@@ -65,6 +65,9 @@ jobs:
           mkdir baseline
           git archive 83e952e05592c95089b98db1ba5ad3003a70bf93 music_studio | tar -xf - -C baseline
           cp music_studio/libblaze_chords.dylib baseline/music_studio/
+          export PATH="$PWD/tools/macos_decoder/output/bin:$PATH"
+          python tests/Blaze-Mac-Waveform-Tests.py
+          python tests/Blaze-Analysis-Lazy-Tests.py
           for variant in old new new old old new; do
             python -u bench_chords.py "$variant"
           done

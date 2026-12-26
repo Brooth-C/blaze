@@ -70,6 +70,7 @@
  };
  const viewState=()=>({tracks,selected,title:sessionTitle,peaks,duration:duration(),loading,pending,enabled:!!sourceName&&!pending,
   loop:loopEnd!==null,loopStart,loopEnd,analysisBusy:busy,analysisTask,
+  analysisStarting:analysisRequested&&analysisRequestRevision===sourceRevision,
   messageState:document.getElementById('error').hidden?'status':'error',message:document.getElementById('error').textContent,
   practiceGuide:guide||result,practiceChords:guide?.chords||result?.chords||[],chords:result?.chords||[],key:(guide||result)?.key||'—',tempo:(guide||result)?.tempo_bpm});
  const snapshot=()=>({active:!host.hidden,selectedTrack:selected,tracks:tracks.map(row=>({id:row.id,label:row.label})),waveformReady:!!peaks,sourceRevision:revision,sessionTitle,guideReady:!!(guide||result)?.chords?.length});
