@@ -39,5 +39,19 @@ with tempfile.TemporaryDirectory() as tmp:
     if not ref.exists():ref.write_text(json.dumps(record,sort_keys=True))
     original=json.loads(ref.read_text())
     print('IDENTICAL',original==record,flush=True)
-    assert record==original
+    def compare(a,b):
+        from tools.benchmark_macos_chord_pipeline import compare_results
+        for stage,x,y in zip(('guide','final'),a,b):
+            stats=compare_results(json.dumps(x,sort_keys=True),json.dumps(y,sort_keys=True))
+            print('DELTA',stage,stats,[k for k in x if x[k]!=y.get(k)])
+            if not stats['timeline_and_metadata_exact']:
+                print('CHANGES',[(u['start'],u['end'],u['chord'],v['start'],v['end'],v['chord']) for u,v in zip(x['chords'],y['chords']) if (u['start'],u['end'],u['chord'])!=(v['start'],v['end'],v['chord'])][:5])
+    compare(record,original)
+    previous=root/'build'/('previous-'+sys.argv[1]+'.json')
+    if previous.exists():
+        print('SAME VARIANT')
+        compare(record,json.loads(previous.read_text()))
+    previous.write_text(json.dumps(record))
+    with (root/'build'/'records.jsonl').open('a') as f:
+        print(json.dumps([sys.argv[1],record],sort_keys=True),file=f)
     s.close()

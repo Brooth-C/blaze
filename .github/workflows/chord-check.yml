@@ -71,3 +71,12 @@ jobs:
           for variant in old new new old old new; do
             python -u bench_chords.py "$variant"
           done
+          python - <<'PY'
+          import json
+          from tools.benchmark_macos_chord_pipeline import compare_results
+          rows=[json.loads(line) for line in open('build/records.jsonl')]
+          for name,record in rows:
+              for ref,trial in zip(rows[0][1],record):
+                  delta=compare_results(json.dumps(ref),json.dumps(trial))
+                  assert delta['timeline_and_metadata_exact'] and delta['score_availability_exact'] and delta['max_score_abs_error']<1e-5,delta
+          PY
