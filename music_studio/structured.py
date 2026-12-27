@@ -126,6 +126,14 @@ def stabilize_equivalent_names(frames):
     return frames
 
 
+def _frame_count(duration):
+    # Duration comes from an integer 22.05 kHz sample count. For example,
+    # 6460 exact windows round-trip as 6460.000000000001 in floating point.
+    # A ceiling there would add a chord starting at the end of the file.
+    samples = round(duration * 22050)
+    return (samples + 511) // 512
+
+
 class StructuredRecognizer:
     def __init__(self,directory):
         # Android shares the exact NumPy decoder while Java owns ORT sessions.
@@ -258,7 +266,7 @@ class StructuredRecognizer:
         return outputs
 
     def decode(self,heads,baseline,baseline_labels,duration,beats,pcm,check=lambda:None):
-        count=min(len(heads[0]),int(np.ceil(duration*22050/512)))
+        count=min(len(heads[0]), _frame_count(duration))
         times=np.arange(count)*512/22050
         baseline_labels=tuple(baseline_labels)
         lookup={label:i for i,label in enumerate(baseline_labels)}
