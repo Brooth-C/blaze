@@ -197,6 +197,69 @@ class DesktopDiscoveryTests(unittest.TestCase):
             self.wait(self.service.request({'action': 'search', 'query': 'failure'}))
             query.assert_called_once()
 
+    def test_mac_filters_share_only_the_same_video_search_and_reopen_warm(self):
+        self.service.verify_playback = True
+        body = {'action': 'search', 'query': 'piano', 'filter': 'all', 'limit': 16}
+        with patch.object(self.service, '_query', return_value=[recording(kind='video')]) as fetch:
+            first = self.wait(self.service.request(body))
+            self.assertEqual(self.service.request(dict(body, filter='videos'))['items'], first['items'])
+            self.service.metadata.clear()
+            self.assertEqual(self.wait(self.service.request(body))['items'], first['items'])
+            self.assertEqual(self.service.request(body)['status'], 'ready')
+            self.wait(self.service.request(dict(body, filter='songs')))
+            self.assertEqual(fetch.call_count, 2)
+
+    @unittest.skipIf(sys.platform == 'win32', 'Mac helper uses POSIX pipes')
+    def test_mac_pipe_reuses_only_complete_responses_and_closes(self):
+        from music_studio.mac_catalogue import Catalogue
+        self.service.verify_playback = True
+        helper = self.service.catalogue = Catalogue()
+        self.service.tools.mkdir()
+        tool = self.service.tools / 'yt-dlp'
+        tool.write_text('#!' + sys.executable + '\n' + """
+import json, sys
+print('blaze-catalogue-1', flush=True)
+for line in sys.stdin:
+    target, limit = json.loads(line)
+    if target.endswith('denied'):
+        print(json.dumps({'error':'HTTP Error 429 secret'}), flush=True)
+    elif target.endswith('blocked'):
+        sys.stdin.readline()
+    else:
+        print(json.dumps({'page':{'_type':'playlist','entries':[
+            {'id':'abcdefghijk','title':target + 'x'*100000},
+            {'id':'abcdefghijk','title':'other','url':'https://youtu.be/lmnopqrstuv'}]}}), flush=True)
+""")
+        tool.chmod(0o755)
+
+        def search(query):
+            return self.service.request({'action': 'search', 'query': query, 'limit': 16})
+
+        with patch.object(self.service, '_command', side_effect=AssertionError('Unexpected CLI retry')):
+            self.assertEqual(self.wait(search('first'))['items'][0]['id'], VIDEO)
+            worker = helper.idle
+            self.assertIsNotNone(worker)
+            result = self.wait(search('second'))
+            self.assertEqual(len(result['items']), 1)
+            self.assertTrue(result['items'][0]['title'].startswith('ytsearch16:second'))
+            self.assertIs(helper.idle, worker)
+            denied = self.wait(search('denied'))
+            self.assertIn('limiting', denied['error'])
+            self.assertNotIn('secret', str(denied))
+            blocked = search('blocked')['requestId']
+            deadline = time.monotonic()+2
+            while self.service.jobs[blocked]['process'] is None and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.service.cancel(blocked)
+            self.service.jobs[blocked]['future'].result(timeout=4)
+            self.assertIsNotNone(worker.poll())
+            self.assertEqual(self.service.status(blocked)['status'], 'cancelled')
+            self.assertEqual(self.wait(search('third'))['status'], 'ready')
+            new_worker = helper.idle
+            self.assertIsNot(new_worker, worker)
+            self.service.close()
+            self.assertIsNotNone(new_worker.poll())
+
     def test_mac_warm_search_returns_ready_without_worker_or_poll(self):
         self.service.verify_playback = True
         body = {'action': 'search', 'query': 'Repeated song', 'filter': 'all', 'limit': 16}

@@ -513,9 +513,10 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
             const answer=await api('/api/discovery-prepare',{item,mode});
             if(generation!==prepareGeneration){if(answer.requestId)api('/api/discovery-cancel',{requestId:answer.requestId}).catch(()=>{});return;}
             prepareRequest=answer.requestId;
+            const wait=macPresentation&&answer.canWait===true;
             for(;;){
                 if(generation!==prepareGeneration)return;
-                const state=await api('/api/discovery?id='+encodeURIComponent(answer.requestId));
+                const state=await api('/api/discovery?id='+encodeURIComponent(answer.requestId)+(wait?'&wait=1':''));
                 if(generation!==prepareGeneration)return;
                 if(state.status==='ready')break;
                 if(state.status==='failed'||state.status==='cancelled'){
@@ -524,7 +525,7 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
                     return;
                 }
                 if(state.progress)setText('playback-message',typeof state.progress==='string'?state.progress:'Preparing '+item.title+'…');
-                await new Promise(resolve=>setTimeout(resolve,350));
+                if(!wait)await new Promise(resolve=>setTimeout(resolve,350));
             }
             if(generation!==prepareGeneration)return;
             const selection=await api('/api/discovery-select',{requestId:prepareRequest,...(window.BlazeMac?{sourceRevision:answer.sourceRevision}:{})});
@@ -687,7 +688,7 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
         if(cached&&cached.expires>performance.now())submitSearch();
         else if(query.length>=2||!query){
             scheduledSearchKey=key;
-            searchTimer=setTimeout(()=>{scheduledSearchKey='';submitSearch();},macPresentation?180:350);
+            searchTimer=setTimeout(()=>{scheduledSearchKey='';submitSearch();},macPresentation?(query.length<4?180:120):350);
         }else{
             if(macPresentation)clearResults();
             setText('explore-status','Keep typing, or press Enter to search.');

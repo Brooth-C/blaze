@@ -77,8 +77,10 @@ def main():
         catalogue = Discovery(Path(directory), tools, tools / 'ffmpeg', verify_playback=True)
         try:
             for scope in ('all', 'songs', 'videos'):
+                started = time.perf_counter()
                 result = settle(catalogue, catalogue.request({
-                    'action': 'search', 'query': 'acoustic piano', 'filter': scope, 'limit': 16}))
+                    'action': 'search', 'query': 'piano practice' if scope == 'videos' else 'acoustic piano', 'filter': scope, 'limit': 16}))
+                elapsed = round((time.perf_counter()-started)*1000)
                 count = len(result['items'])
                 image_bytes = 0
                 if result['status'] == 'ready' and count:
@@ -88,7 +90,7 @@ def main():
                         raise RuntimeError('Live thumbnail did not return an image.')
                     image_bytes = len(image)
                 receipt['checks'].append({'filter': scope, 'status': result['status'], 'count': count,
-                                          'thumbnailBytes': image_bytes, 'error': result['error']})
+                                          'searchMs': elapsed, 'thumbnailBytes': image_bytes, 'error': result['error']})
             if args.playback:
                 check_playback(catalogue, tools, receipt)
             receipt['ok'] = all(row['status'] == 'ready' and row['count'] > 0 and row['thumbnailBytes'] > 0 for row in receipt['checks'])

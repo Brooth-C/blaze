@@ -887,6 +887,8 @@ def create_server(studio, port=0):
                         with studio.lock:
                             prepared = manager.prepare(body)
                             prepared['sourceRevision'] = studio.source_revision
+                            if studio.presentation == 'mac' and callable(getattr(manager, 'wait_status', None)):
+                                prepared['canWait'] = True
                         self.json(prepared)
                     elif path == '/api/discovery-select':
                         with studio.lock:

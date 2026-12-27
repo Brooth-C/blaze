@@ -273,6 +273,11 @@ class Discovery:
         self.art_directory.mkdir(exist_ok=True)
         self.tools, self.ffmpeg = Path(tools), Path(ffmpeg)
         self.verify_playback, self.latest_prepare = verify_playback, None
+        self.catalogue = None
+        if verify_playback and sys.platform == 'darwin' and (
+                getattr(sys, 'frozen', False) or self.tools.parent.name == 'Resources'):
+            from .mac_catalogue import Catalogue
+            self.catalogue = Catalogue()
         self.playback_order_path = self.directory / 'playback-order'
         self.playback_order = self._load_playback_order() if verify_playback else []
         self.lock = threading.RLock()
@@ -465,9 +470,14 @@ class Discovery:
                         job['process'] = None
 
     def _query(self, job, target, scope, limit):
-        raw = self._command(job, ['--flat-playlist', '--skip-download', '--dump-single-json',
-                                  '--playlist-items', f'1:{limit}', '--yes-playlist', '--', target])
-        info = json.loads(raw)
+        info = None
+        if self.catalogue and target.startswith(('ytsearch', 'https://music.youtube.com/search?',
+                                                 'https://www.youtube.com/results?')):
+            info = self.catalogue.query(self, job, target, limit)
+        if info is None:
+            raw = self._command(job, ['--flat-playlist', '--skip-download', '--dump-single-json',
+                                      '--playlist-items', f'1:{limit}', '--yes-playlist', '--', target])
+            info = json.loads(raw)
         if not isinstance(info, dict):
             raise SearchUnavailable('YouTube returned an incomplete response. Try again.')
         entries = info.get('entries') or [] if info.get('_type') in ('playlist', 'multi_video') else [info]
@@ -579,7 +589,9 @@ class Discovery:
                 raise ValueError('Enter a search between 1 and 256 characters.')
             query = query.strip()
             linked_id = _youtube_link(query) if self.verify_playback and scope in ('all', 'videos', 'songs') else None
-            key = ('recording', scope, linked_id) if linked_id else (action, scope, query, limit)
+            # Both filters use exactly the same video-only ytsearch and fallback.
+            cache_scope = 'all' if self.verify_playback and scope == 'videos' else scope
+            key = ('recording', cache_scope, linked_id) if linked_id else (action, cache_scope, query, limit)
         elif action == 'browse':
             item = self._issued(body.get('item'))
             if item['kind'] not in ('artist', 'playlist', 'album'):
@@ -622,6 +634,15 @@ class Discovery:
                     rows = json.loads(cache_file.read_text())
                     items = [canonical_item(row) for row in rows[:limit]] if isinstance(rows, list) else []
                     if items:
+                        if self.verify_playback:
+                            remaining = (21600 if action == 'recommend' else 120) - (time.time() - cache_file.stat().st_mtime)
+                            with self.lock:
+                                if profile_epoch != self.profile_epoch or (epoch != self.epoch and action == 'recommend'):
+                                    raise Cancelled()
+                                self.metadata[key] = (time.monotonic() + remaining, items)
+                                self.metadata.move_to_end(key)
+                                while len(self.metadata) > 12:
+                                    self.metadata.popitem(last=False)
                         return {'items': [self._public(row) for row in items]}
             except (OSError, ValueError, TypeError):
                 pass
@@ -728,7 +749,9 @@ class Discovery:
             job['cancel'].set()
             job['done'].set()
             job.update(status='cancelled', error='Request cancelled.')
-            process = job['process']
+            # The search pipe checks cancellation during its bounded read.
+            # Closing it gracefully lets the frozen bootloader clean up.
+            process = None if job.get('catalogue') else job['process']
             job['future'].cancel()
         self._stop_process(process)
 
@@ -1024,6 +1047,8 @@ class Discovery:
             identities = list(self.jobs)
         for identity in identities:
             self.cancel(identity)
+        if self.catalogue:
+            self.catalogue.close()
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.player_pool.shutdown(wait=False, cancel_futures=True)
         if self.tls_lock.acquire(blocking=False):
