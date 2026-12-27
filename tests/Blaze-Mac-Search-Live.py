@@ -76,11 +76,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix='blaze-live-search-') as directory:
         catalogue = Discovery(Path(directory), tools, tools / 'ffmpeg', verify_playback=True)
         try:
+            previous = None
             for scope in ('all', 'songs', 'videos'):
                 started = time.perf_counter()
                 result = settle(catalogue, catalogue.request({
                     'action': 'search', 'query': 'piano practice' if scope == 'videos' else 'acoustic piano', 'filter': scope, 'limit': 16}))
                 elapsed = round((time.perf_counter()-started)*1000)
+                worker = catalogue.catalogue.idle if catalogue.catalogue else None
+                reused = worker is not None and worker is previous
+                previous = worker
                 count = len(result['items'])
                 image_bytes = 0
                 if result['status'] == 'ready' and count:
@@ -90,7 +94,8 @@ def main():
                         raise RuntimeError('Live thumbnail did not return an image.')
                     image_bytes = len(image)
                 receipt['checks'].append({'filter': scope, 'status': result['status'], 'count': count,
-                                          'searchMs': elapsed, 'thumbnailBytes': image_bytes, 'error': result['error']})
+                                          'searchMs': elapsed, 'helperReused': reused,
+                                          'thumbnailBytes': image_bytes, 'error': result['error']})
             if args.playback:
                 check_playback(catalogue, tools, receipt)
             receipt['ok'] = all(row['status'] == 'ready' and row['count'] > 0 and row['thumbnailBytes'] > 0 for row in receipt['checks'])

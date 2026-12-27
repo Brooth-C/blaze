@@ -237,7 +237,7 @@ async function fit(page,ids,message){
         const preparation=page.waitForResponse(response=>response.url()===base+'/api/discovery-prepare'&&response.request().method()==='POST');
         await page.locator('.discovery-primary').first().click();
         const pending=(await (await preparation).json()).requestId;
-        const lateReply=page.waitForResponse(response=>response.url()===base+'/api/discovery?id='+encodeURIComponent(pending));
+        const lateReply=page.waitForResponse(response=>response.url()===base+'/api/discovery?id='+encodeURIComponent(pending)+'&wait=1');
         await page.evaluate(async()=>{
             if(!window.BlazeMac.beginImport())throw Error('Native file handoff was refused');
             const response=await fetch('/api/import',{method:'POST',headers:{
