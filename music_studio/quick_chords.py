@@ -138,17 +138,30 @@ def timeline(signal, rate, duration, check):
     return events
 
 
+MONO_RATE = 2205
+
+
+def mono_output(seconds, destination):
+    """Match the sample clock whether decoding alone or with the waveform."""
+    return ['-map', '0:a:0', '-vn', '-sn', '-dn', '-t', str(seconds),
+            '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-ar', str(MONO_RATE),
+            '-c:a', 'pcm_s16le', '-f', 's16le', destination]
+
+
+def _mono_samples(data):
+    return np.frombuffer(data, dtype='<i2').astype(np.float32)/32768., MONO_RATE, len(data)/(2*MONO_RATE)
+
+
 class QuickAnalyzer(Analyzer):
+    prepared_pcm = None
+
     def _decode(self, path):
         pcm = _pcm_wave(path, self.check)
         if pcm is not None:
             return pcm
         self.check()
-        rate = 2205
         command = [self.ffmpeg, '-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe',
-                   '-threads', '2', '-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn',
-                   '-t', str(MAX_SECONDS + 1), '-af', 'aresample=async=1:first_pts=0',
-                   '-ac', '1', '-ar', str(rate), '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1']
+                   '-threads', '2', '-i', str(path), *mono_output(MAX_SECONDS+1, 'pipe:1')]
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               stdin=subprocess.DEVNULL) as process:
             self.process = process
@@ -165,15 +178,18 @@ class QuickAnalyzer(Analyzer):
                 self.process = None
         if process.returncode or not data or len(data) % 2:
             raise ValueError('Could not read the audio track.')
-        if len(data) > 2 * MAX_SECONDS * rate:
+        if len(data) > 2 * MAX_SECONDS * MONO_RATE:
             raise ValueError('Choose a recording up to two hours long.')
-        return np.frombuffer(data, dtype='<i2').astype(np.float32)/32768., rate, len(data)/(2*rate)
+        return _mono_samples(data)
 
     def analyze(self, source, progress=lambda message: None):
         started = time.perf_counter()
         checksum = self._source_digest(source)
         progress('Finding chords…')
-        signal, rate, duration = self._decode(source)
+        if self.prepared_pcm is not None and self.prepared_pcm[0] == checksum:
+            signal, rate, duration = _mono_samples(self.prepared_pcm[1])
+        else:
+            signal, rate, duration = self._decode(source)
         events = timeline(signal, rate, duration, self.check)
         self.check()
         bins = np.linspace(0, len(signal), min(len(signal), 1024), endpoint=False, dtype=int)

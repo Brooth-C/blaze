@@ -1,4 +1,5 @@
 """Check the standalone Mac chord-only worker without neural weights."""
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from music_studio.engine import AnalysisCancelled
 from music_studio.quick_chords import QuickAnalyzer, QuickBundle, timeline, _pcm_wave
 from music_studio.server import Studio
 from music_studio.store import export_csv, validate
+from music_studio.waveform import Waveforms
 
 
 def tones(rate, seconds, notes):
@@ -111,6 +113,31 @@ class QuickChordsTests(unittest.TestCase):
         subprocess.run(['ffmpeg', '-v', 'error', '-i', str(self.path), str(compressed)], check=True)
         result = validate(QuickAnalyzer(QuickBundle(), 'ffmpeg').analyze(compressed))
         self.assertEqual([e['chord'] for e in result['chords']], ['C:maj', 'N', 'A:min7'])
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and sys.platform != 'win32', 'POSIX FFmpeg required')
+    def test_waveform_audio_reuse_is_private_verified_and_matches_cold_decode(self):
+        self.recording()
+        compressed = self.path.with_suffix('.flac')
+        subprocess.run(['ffmpeg', '-v', 'error', '-i', str(self.path), str(compressed)], check=True)
+        cold = QuickAnalyzer(QuickBundle(), 'ffmpeg').analyze(compressed)
+        studio = Studio(self.root/'state', 'ffmpeg', compressed)
+        self.addCleanup(studio.close)
+        studio.presentation = 'mac'
+        studio.waveforms = Waveforms('ffmpeg')
+        checksum = hashlib.sha256(compressed.read_bytes()).hexdigest()
+        for _ in range(2):
+            public = studio.waveforms.get(compressed)
+            self.assertNotIn('_prepared', public)
+        self.assertIsNotNone(studio.waveforms.prepared_pcm(checksum))
+        self.assertIsNone(studio.waveforms.prepared_pcm('different recording'))
+        with patch.object(QuickAnalyzer, '_decode', side_effect=AssertionError('Second decode')):
+            studio.analyze('quick')
+            studio.worker.join(10)
+        self.assertEqual(studio.state['analysisTask']['status'], 'done')
+        for key in ('waveform', 'duration', 'key', 'chords', 'source_sha256'):
+            self.assertEqual(studio.state['result'][key], cold[key])
+        studio.waveforms.close()
+        self.assertIsNone(studio.waveforms.prepared_pcm(checksum))
 
 
 if __name__ == '__main__':

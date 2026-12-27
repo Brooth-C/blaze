@@ -361,6 +361,8 @@ class Studio:
                         next_stage('inference')
                         analyzer_type = QuickAnalyzer if quick else ChordMiniAnalyzer if candidate else Analyzer
                         analyzer = analyzer_type(bundle, self.ffmpeg)
+                        if quick and self.waveforms is not None:
+                            analyzer.prepared_pcm = self.waveforms.prepared_pcm(checksum)
                         if self.presentation == 'mac' and not candidate and not quick:
                             analyzer.chords_ready = publish_chords
                             analyzer.rhythm_backend = rhythm_backend
