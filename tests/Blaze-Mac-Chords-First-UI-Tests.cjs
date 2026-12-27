@@ -44,6 +44,7 @@ class Recognition:
         preview=dict(value,analysis_stage='chords',rhythm_status='pending')
         while not (root/'show-chords').exists():
             self.check();time.sleep(.01)
+        self.checkpoint=object()
         self.chords_ready(preview)
         progress('Finding beats and meter locally · 1 / 1')
         while not (root/'finish-rhythm').exists():
@@ -248,6 +249,7 @@ async function preview(){
  await page.locator('#practice-analyze').click();
  await page.waitForFunction(()=>!window.BlazeMacStudio.viewState().analysisBusy&&document.getElementById('practice-chord-help').textContent==='Chords ready · Rhythm stopped');
  assert.equal(await page.locator('#practice-current-chord strong').textContent(),'C#');
+ assert.equal(await page.locator('#practice-analyze').textContent(),'Finish rhythm');
  assert.equal(await page.locator('#practice-analysis-progress').isVisible(),false,'Cancelled analysis left progress active');
  assert.equal(await page.locator('#media').evaluate(media=>media.paused),false);
  assert.equal(fs.readdirSync(path.join(data,'state','analyses')).filter(name=>name.endsWith('.json')).length,0);

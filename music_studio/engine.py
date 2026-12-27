@@ -1,5 +1,8 @@
 """Offline pretrained BTC inference. Runtime needs only NumPy and ONNX Runtime."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
+from typing import NamedTuple
 import hashlib
 import json
 import math
@@ -289,6 +292,14 @@ def _consume_onset_spectrum(spectrum, previous):
     return spectrum.sum(axis=1)/np.maximum(1e-8,totals),last
 
 
+class ChordCheckpoint(NamedTuple):
+    """In-memory evidence for one interrupted Practice job, without source audio."""
+    guide: dict
+    samples: int
+    baseline: np.ndarray
+    heads: list
+
+
 class Analyzer:
     def __init__(self, bundle, ffmpeg):
         self.bundle = bundle
@@ -301,6 +312,7 @@ class Analyzer:
         # Mac Practice can show the full ensemble's preliminary chords before
         # rhythm-aware refinement. Other callers retain the original ordering.
         self.chords_ready = None
+        self.checkpoint = None
 
     def cancel(self):
         self.cancelled.set()
@@ -346,6 +358,41 @@ class Analyzer:
                 digest.update(block)
         return digest.hexdigest()
 
+    def _mapped_baseline(self, pcm, timings):
+        """Replay the original half-window reads from the shared decoded audio."""
+        started = time.perf_counter()
+        blocks = _BaselineBlocks(self.bundle.metadata['classes'])
+        try:
+            for start in range(0, len(pcm), CHUNK // 2):
+                self.check()
+                context = pcm[start:start+CHUNK]
+                probs = self.bundle.predict(context) if len(context) >= 128 else None
+                count = len(probs) if probs is not None else math.ceil(len(context)/2048)
+                blocks.add(start // 2048, probs, count)
+                if start + CHUNK >= len(pcm):
+                    break
+            return blocks.finish()
+        finally:
+            self.bundle.frontend.close()
+            self.bundle.network.close()
+            timings['baseline_seconds'] = round(time.perf_counter()-started, 3)
+
+    def _ensemble(self, recognizer, timings, progress, baseline_job=None):
+        def check():
+            self.check()
+            if baseline_job is not None and baseline_job.done():
+                baseline_job.result()  # Surface a baseline failure at the next window.
+
+        check()
+        progress('Reading harmony and tuning locally…')
+        start = time.perf_counter()
+        features, audio = recognizer.features()
+        timings['harmony_features_seconds'] = round(time.perf_counter()-start, 3)
+        start = time.perf_counter()
+        heads = recognizer.predict_features(features, check, progress)
+        timings['ensemble_seconds'] = round(time.perf_counter()-start, 3)
+        return heads, audio
+
     def _analyze(self, source, progress=lambda message: None):
         path = Path(source).resolve()
         if not path.is_file() or path.stat().st_size == 0:
@@ -361,11 +408,31 @@ class Analyzer:
                    '-af', 'aresample=async=1:first_pts=0', '-ac', '1', '-ar', str(RATE), '-c:a', 'pcm_s16le', '-f', 'wav', 'pipe:1']
         started = time.perf_counter()
         timings = {}
+        chords_first = rhythm is not None and callable(self.chords_ready)
+        resume = self.checkpoint if chords_first and self.bundle.structured else None
+        if resume is not None and resume.guide['source_sha256'] != source_sha256:
+            resume = self.checkpoint = None
+        if resume is not None:
+            # Studio has rehashed the open input and verified the model bundle
+            # before handing us the checkpoint. Keep the original guide private.
+            value = deepcopy(resume.guide)
+            value.update(audio_file=path.name, analysis_seconds=0.)
+            self.check()
+            self.chords_ready(value)
+            self.check()
+            timings['chords_ready_seconds'] = round(time.perf_counter()-started, 3)
+            timings['resumed_chords'] = True
+            progress('Preparing rhythm…')
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.process = process
         frames = []
-        baseline_blocks = _BaselineBlocks(self.bundle.metadata['classes']) if self.bundle.structured else None
+        # Both recognizers need the same decoded samples and only meet at
+        # the final decoder. Overlap their work on Apple Silicon in Practice.
+        overlap = chords_first and getattr(self.bundle.structured, 'parallel_folds', False) is True
+        defer_baseline = overlap or resume is not None
+        baseline_blocks = (_BaselineBlocks(self.bundle.metadata['classes'])
+                           if self.bundle.structured and not defer_baseline else None)
         onsets = []
         waveform = []
         sample_count = 0
@@ -401,9 +468,6 @@ class Analyzer:
                     rhythm.audio.feed(new_pcm)
                 if self.bundle.structured:
                     self.bundle.structured.feed(new_pcm)
-                pcm = np.concatenate((context_tail, new_pcm)) if context_tail.size else new_pcm
-                # All nonfinal reads contain at least half a context.
-                context_tail = new_pcm[-(CHUNK // 2):]
                 if sample_count / RATE > MAX_SECONDS:
                     raise ValueError('Choose media shorter than two hours.')
                 envelope = np.concatenate((envelope_tail, new_pcm)) if envelope_tail.size else new_pcm
@@ -418,6 +482,12 @@ class Analyzer:
                     onsets.extend(np.maximum(0, flux - .05).tolist())
                     spectral_tail = spectral_signal[-1792:].copy()
                 waveform.extend(waveform_peaks(blocks))
+                if defer_baseline:
+                    if len(data) < read_samples * 2:
+                        break
+                    continue
+                pcm = np.concatenate((context_tail, new_pcm)) if context_tail.size else new_pcm
+                context_tail = new_pcm[-(CHUNK // 2):]
                 if len(pcm) < 128:
                     probabilities = None
                 else:
@@ -471,11 +541,12 @@ class Analyzer:
             if frame.pop('_silent'):
                 label, score = 'N', 0.
             frame['chord'], frame['model_score'] = label, score
-        # Baseline inference is finished. Keep only its probabilities while the
-        # rhythm/ensemble stages run, rather than retaining their model arenas.
-        self.bundle.frontend.close()
-        self.bundle.network.close()
-        timings['baseline_seconds'] = round(time.perf_counter()-started, 3)
+        if defer_baseline:
+            timings['audio_preparation_seconds'] = round(time.perf_counter()-started, 3)
+        else:
+            self.bundle.frontend.close()
+            self.bundle.network.close()
+            timings['baseline_seconds'] = round(time.perf_counter()-started, 3)
         duration = sample_count / RATE
         if waveform:
             width = min(1024, len(waveform))
@@ -516,28 +587,38 @@ class Analyzer:
             self.check()
             # The preview consumer may edit its copy before rhythm finishes.
             value = result_for([dict(event) for event in events], {}, preliminary=True)
+            if (self.bundle.structured and self.verified_input and duration <= 600
+                    and baseline.nbytes + sum(head.nbytes for head in heads) <= 16 * 1024**2):
+                self.checkpoint = ChordCheckpoint(deepcopy(value), sample_count, baseline, heads)
             timings['chords_ready_seconds'] = round(time.perf_counter()-started, 3)
             self.chords_ready(value)
             self.check()
 
-        chords_first = rhythm is not None and callable(self.chords_ready)
         rhythm_result = {} if chords_first else find_rhythm()
         if self.bundle.structured:
             recognizer = self.bundle.structured
             try:
-                self.check();progress('Reading harmony and tuning locally…')
-                stage_started = time.perf_counter()
-                features, decoded_audio = recognizer.features()
-                timings['harmony_features_seconds'] = round(time.perf_counter()-stage_started, 3)
+                if resume is not None:
+                    if sample_count != resume.samples:
+                        self.checkpoint = None
+                        raise ValueError('The decoded duration changed. Start analysis again.')
+                    baseline, heads = resume.baseline, resume.heads
+                    decoded_audio = recognizer.mapped_audio()
+                elif overlap:
+                    # Join before any model/session or backing file can be closed.
+                    with ThreadPoolExecutor(1, thread_name_prefix='chord-baseline') as pool:
+                        pending = pool.submit(self._mapped_baseline, recognizer.mapped_audio(), timings)
+                        try:
+                            heads, decoded_audio = self._ensemble(recognizer, timings, progress, pending)
+                            baseline = pending.result()
+                        except BaseException:
+                            # Stop the other worker at its next window before joining.
+                            self.cancelled.set()
+                            raise
+                else:
+                    heads, decoded_audio = self._ensemble(recognizer, timings, progress)
                 try:
-                    stage_started = time.perf_counter()
-                    heads = recognizer.predict_features(features, self.check, progress)
-                    timings['ensemble_seconds'] = round(time.perf_counter()-stage_started, 3)
-                    # Each ensemble session has already been released by
-                    # predict_features. Keep its compact predictions and the
-                    # original mapped PCM, rather than rerunning any network.
-                    del features
-                    if chords_first:
+                    if chords_first and resume is None:
                         stage_started = time.perf_counter()
                         frames = recognizer.decode(heads, baseline,
                             self.bundle.manifest['models']['extended']['labels'], duration, [], decoded_audio, self.check)
@@ -545,6 +626,9 @@ class Analyzer:
                         events = chord_events(frames)
                         del frames
                         publish_chords(events)
+                    elif resume is not None:
+                        events = [dict(event) for event in resume.guide['chords']]
+                    if chords_first:
                         rhythm_result = find_rhythm()
                         self.check()
                     beats = rhythm_result.get('beats', [])

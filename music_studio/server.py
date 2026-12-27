@@ -60,6 +60,7 @@ class Studio:
         self.worker = None
         self.analysis_cancel = threading.Event()
         self.analysis_results = OrderedDict()
+        self.interrupted_chords = None
         self.result_identity = None
         self.analysis_aliases = {}
         self.closed = False
@@ -105,6 +106,9 @@ class Studio:
             if state.get('analysisTask'):
                 state['analysisTask'] = dict(state['analysisTask'])
             if self.presentation == 'mac':
+                if self.interrupted_chords is not None and state.get('analysisTask'):
+                    if state['analysisTask'].get('analysisId') == self.interrupted_chords[0]:
+                        state['analysisTask']['canResumeRhythm'] = True
                 state['analysisRevision'] = self.analysis_revision
                 state['rhythmBackend'] = self.rhythm_backend
                 state['pianoSpeed'] = self.piano_speed
@@ -247,7 +251,7 @@ class Studio:
                 result = None
                 error = None
                 cancelled = False
-                bundle = None
+                bundle = analyzer = None
                 cache_hit = False
                 preview_result = None
                 first_chords_seconds = None
@@ -353,6 +357,14 @@ class Studio:
                         if self.presentation == 'mac' and not candidate:
                             analyzer.chords_ready = publish_chords
                             analyzer.rhythm_backend = rhythm_backend
+                            # Match byte content and model versions, never a filename
+                            # or timestamp. A partial result cannot satisfy Store.load.
+                            with self.lock:
+                                interrupted = self.interrupted_chords
+                                self.interrupted_chords = None
+                            if interrupted is not None and interrupted[0] == identity:
+                                analyzer.checkpoint = interrupted[1]
+                            del interrupted
                         if pinned:
                             # This private copy was hashed while being written above.
                             stamp = pinned.stat()
@@ -389,6 +401,12 @@ class Studio:
                     # Keep busy until cleanup is complete. A new job can never
                     # have its analyzer/progress cleared by an older worker.
                     with self.lock:
+                        if preview_result is not None and (cancelled or error) and not self.closed:
+                            checkpoint = getattr(analyzer, 'checkpoint', None)
+                            if checkpoint is not None:
+                                self.interrupted_chords = (identity, checkpoint)
+                        elif not cancelled and not error:
+                            self.interrupted_chords = None
                         self.analyzer = None
                         self.state['busy'] = False
                         current_key = None
@@ -455,6 +473,7 @@ class Studio:
     def close(self):
         with self.lock:
             self.closed = True
+            self.interrupted_chords = None
             self._notify_analysis()
         self.cancel_analysis()
         if self.waveforms:
@@ -946,6 +965,8 @@ def create_server(studio, port=0):
                         studio.state['result'] = studio.store.edit_rhythm(studio.state['result'], body.get('correction'))
                         studio._notify_analysis()
                 elif path == '/api/clear-cache':
+                    with studio.lock:
+                        studio.interrupted_chords = None
                     studio.store.clear_cache()
                 else:
                     self.json({'error': 'Not found.'}, 404)

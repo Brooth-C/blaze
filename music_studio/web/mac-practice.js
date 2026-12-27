@@ -285,6 +285,7 @@
   const matchingTask=task?.analysisId&&guideId?task.analysisId===guideId:task?.sourceRevision===sourceRevision;
   const findingRhythm=state.analysisBusy&&matchingTask&&task?.phase==='rhythm'&&task.chordsReady&&events.length;
   const provisional=guide?.analysis_stage==='chords';
+  const canFinish=provisional&&matchingTask&&task?.canResumeRhythm;
   const readyMessage=provisional?(guide.rhythm_status==='failed'?'Chords ready · Rhythm unavailable':guide.rhythm_status==='cancelled'?'Chords ready · Rhythm stopped':'Chords ready · Timing not refined'):'';
   text($('chord-help'),sketch?'Preview · Checking chords…':findingRhythm?'Chords ready · Finding rhythm…':state.analysisBusy?'Analysing '+(task?.sourceName||'your recording')+'…':events.length?readyMessage:'Analyse to see the chords.');
   prop($('chord-help'),'title',sketch?'Estimated major and minor chords. The full guide will replace this preview.':provisional?'Chord timing will be refined when rhythm analysis finishes.':'');
@@ -293,7 +294,7 @@
   attr($('analysis-progress'),'aria-label',findingRhythm?'Finding rhythm. Chords are ready.':'Analysing chords');
   attr($('analysis-progress'),'data-phase',findingRhythm?'rhythm':'chords');
   attr(chordSection,'data-analysis-stage',sketch?'preview':provisional?'chords':'complete');
-  text($('analyze'),findingRhythm?'Stop rhythm':state.analysisBusy?'Cancel analysis':events.length?'Analyse again':'Analyse chords');prop($('analyze'),'disabled',!hasSong());
+  text($('analyze'),findingRhythm?'Stop rhythm':state.analysisBusy?'Cancel analysis':canFinish?'Finish rhythm':events.length?'Analyse again':'Analyse chords');prop($('analyze'),'disabled',!hasSong());
  }
  function drawWave(){
   const canvas=$('wave'),width=canvas.clientWidth,height=canvas.clientHeight,dpr=devicePixelRatio||1,data=state.peaks;

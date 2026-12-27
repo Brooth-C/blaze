@@ -183,9 +183,12 @@ class StructuredRecognizer:
     def begin(self):
         self.close();self.audio=tempfile.TemporaryFile();self.samples=0
 
-    def features(self):
+    def mapped_audio(self):
         self.audio.flush()
-        pcm=np.memmap(self.audio,dtype=np.float32,mode='r',shape=(self.samples,))
+        return np.memmap(self.audio, dtype=np.float32, mode='r', shape=(self.samples,))
+
+    def features(self):
+        pcm=self.mapped_audio()
         try:return self.frontend.extract(pcm)[:,18:270],pcm
         except BaseException:del pcm;raise
 
