@@ -1,5 +1,7 @@
 # Blaze chord finder speed report
 
+See the [updated full guide and rhythm retry measurements](MAC-CHORD-RETRY.md) for the latest test build.
+
 ## What a player sees
 
 On the Mac Practice screen, **Analyse chords** can now show a major or minor
