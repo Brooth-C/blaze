@@ -231,6 +231,10 @@ class Studio:
             # where in-place rewrites can have indistinguishable timestamps.
             known_result = self.analysis_results.get(source_key)
             defer_copy = pinned is not None and known_result is not None and known_result.get('analysis_stage') != 'chords'
+            # Keep an immutable reference while another waveform may replace
+            # the single prepared slot. Only a fresh SHA-256 match permits reuse.
+            prepared = self.waveforms.latest_pcm() if quick and self.waveforms is not None else None
+            defer_copy = defer_copy or prepared is not None
             cancel = threading.Event()
             self.analysis_cancel = cancel
             task = {'sourceName': name, 'sourceRevision': self.source_revision, 'status': 'running',
@@ -350,7 +354,8 @@ class Studio:
                     with self.lock:
                         task['analysisId'] = identity
                     result = self.store.load(identity)
-                    if result is None and defer_copy:
+                    reuse = prepared is not None and prepared[0] == checksum
+                    if result is None and defer_copy and not reuse:
                         next_stage('preparation')
                         stream.seek(0)
                         if prepare_recording(pinned) != checksum:
@@ -361,8 +366,6 @@ class Studio:
                         next_stage('inference')
                         analyzer_type = QuickAnalyzer if quick else ChordMiniAnalyzer if candidate else Analyzer
                         analyzer = analyzer_type(bundle, self.ffmpeg)
-                        if quick and self.waveforms is not None:
-                            analyzer.prepared_pcm = self.waveforms.prepared_pcm(checksum)
                         if self.presentation == 'mac' and not candidate and not quick:
                             analyzer.chords_ready = publish_chords
                             analyzer.rhythm_backend = rhythm_backend
@@ -374,7 +377,7 @@ class Studio:
                             if interrupted is not None and interrupted[0] == identity:
                                 analyzer.checkpoint = interrupted[1]
                             del interrupted
-                        if pinned:
+                        if pinned and not reuse:
                             # This private copy was hashed while being written above.
                             stamp = pinned.stat()
                             analyzer.verified_input = (pinned,
@@ -385,7 +388,10 @@ class Studio:
                         if cancel.is_set():
                             analyzer.cancel()
                         analyzer.check()
-                        result = analyzer.analyze(pinned or source, progress)
+                        if reuse:
+                            result = analyzer.analyze_prepared(pinned, checksum, prepared, progress)
+                        else:
+                            result = analyzer.analyze(pinned or source, progress)
                         check()
                         next_stage('save')
                         result = self.store.save(result)

@@ -96,6 +96,62 @@ class QuickChordsTests(unittest.TestCase):
         self.assertEqual(studio.state['analysisTask']['status'], 'done')
         self.assertEqual(studio.state['result']['chords'][0]['chord'], 'F:maj')
 
+    def test_native_waveform_uses_exact_samples_and_skips_private_copy(self):
+        import struct
+        for rate, channels in ((44100, 2), (48000, 1)):
+            self.recording(rate, channels, 8.01)
+            # Exercise non-audio chunks before and after the samples.
+            raw = self.path.read_bytes()
+            extra = b'JUNK' + struct.pack('<I', 4) + b'abcd'
+            self.path.write_bytes(b'RIFF' + struct.pack('<I', len(raw)-8+2*len(extra)) +
+                                  raw[8:12] + extra + raw[12:] + extra)
+            cold = QuickAnalyzer(QuickBundle(), 'ffmpeg').analyze(self.path)
+            studio = Studio(self.root/str(rate), 'ffmpeg', self.path)
+            self.addCleanup(studio.close)
+            studio.presentation = 'mac'
+            studio.waveforms = Waveforms('unused')
+            wave_data = studio.waveforms.get(self.path)
+            self.assertNotIn('_prepared', wave_data)
+            self.assertEqual(wave_data['sourceSampleRate'], rate)
+            self.assertEqual(wave_data['sourceChannels'], channels)
+            self.assertEqual(wave_data['duration'], cold['duration'])
+            self.assertTrue(wave_data['chordPreview'])
+            prepared = studio.waveforms.prepared_pcm(cold['source_sha256'])
+            self.assertFalse(prepared[1][0].flags.writeable)
+            np.testing.assert_array_equal(prepared[1][0], _pcm_wave(self.path, lambda: None)[0])
+            with patch.object(QuickAnalyzer, '_decode', side_effect=AssertionError('Second decode')), \
+                    patch('music_studio.server.shutil.disk_usage', side_effect=AssertionError('Private copy')):
+                studio.analyze('quick')
+                studio.worker.join(10)
+            self.assertEqual(studio.state['analysisTask']['status'], 'done', studio.state['error'])
+            for key in ('waveform', 'duration', 'key', 'chords', 'source_sha256'):
+                self.assertEqual(studio.state['result'][key], cold[key])
+
+    def test_native_peaks_include_both_sides_of_filter_boundaries(self):
+        count = 20*32768 + 301
+        samples = np.random.default_rng(24).integers(-32768, 32768, size=(count, 2), dtype='<i2')
+        with wave.open(str(self.path), 'wb') as stream:
+            stream.setparams((2, 2, 44100, count, 'NONE', 'not compressed'))
+            stream.writeframes(samples.tobytes())
+        value = Waveforms('unused').get(self.path)
+        edges = np.arange(8192)*count//8192
+        expected = np.stack([op.reduceat(samples, edges, axis=0).T for op in (np.minimum, np.maximum)], axis=-1)
+        np.testing.assert_array_equal(value['peaks'], np.round(expected/32768., 6))
+
+    def test_changed_wave_cannot_reuse_prepared_audio(self):
+        self.recording()
+        studio = Studio(self.root/'state', 'ffmpeg', self.path)
+        self.addCleanup(studio.close)
+        studio.presentation = 'mac'
+        studio.waveforms = Waveforms('unused')
+        studio.waveforms.get(self.path)
+        raw = self.path.read_bytes()
+        self.path.write_bytes(raw[:44] + bytes(len(raw)-44))
+        studio.analyze('quick')
+        studio.worker.join(10)
+        self.assertEqual(studio.state['analysisTask']['status'], 'done')
+        self.assertEqual([e['chord'] for e in studio.state['result']['chords']], ['N'])
+
     def test_truncation_and_cancellation(self):
         self.recording()
         self.path.write_bytes(self.path.read_bytes()[:-20])

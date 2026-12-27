@@ -5,6 +5,7 @@ low-rate temporary stream, then reduces that stream into at most 8,192 pairs
 per channel. The low decode rate describes the envelope, not the source audio.
 """
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import struct
 import tempfile
 import threading
 import time
+import wave
 
 import numpy as np
 
@@ -48,7 +50,6 @@ def source_format(source):
 
 def _preview_chords(stereo, check):
     """Conservative, display-only triads from the waveform's existing 4 kHz PCM."""
-    from .chords import ROOTS
     # Never store this sketch as an analysis. It has no rhythm, key, extensions
     # or model confidence. Skip long recordings to bound work on the open path.
     hop, width = DECODE_RATE // 4, 2048
@@ -56,6 +57,15 @@ def _preview_chords(stereo, check):
         return []
     signal = np.add(stereo[:, 0], stereo[:, 1], dtype=np.float64)
     signal *= .5
+    return _preview_signal(signal, check, DECODE_RATE, hop, width)
+
+
+def _preview_signal(signal, check, rate, hop, width):
+    from .chords import ROOTS
+    if len(signal) < width:
+        return []
+    lo = round(70 * width / rate)
+    hi = min(width//2, round(1200 * width / rate) + 1)
     padded = np.pad(signal, (width//2-hop//2, width//2+hop//2))
     frames = np.lib.stride_tricks.sliding_window_view(padded, width)[::hop]
     frames = frames[:(len(signal)+hop-1)//hop]
@@ -68,11 +78,11 @@ def _preview_chords(stereo, check):
         chunk = frames[start:start+96]
         magnitude = np.abs(np.fft.rfft(chunk * window, axis=1))
         # Assign local peaks to pitch classes with sub-bin interpolation.
-        left, mid, right = magnitude[:, 35:614], magnitude[:, 36:615], magnitude[:, 37:616]
+        left, mid, right = magnitude[:, lo-1:hi-1], magnitude[:, lo:hi], magnitude[:, lo+1:hi+1]
         rows, bins = np.nonzero((mid > left) & (mid >= right) &
                                 (mid > .08 * mid.max(axis=1, keepdims=True)))
         a, b, c = left[rows, bins], mid[rows, bins], right[rows, bins]
-        hz = (bins + 36 + .5 * (a-c)/(a-2*b+c)) * (DECODE_RATE/width)
+        hz = (bins + lo + .5 * (a-c)/(a-2*b+c)) * (rate/width)
         pitch = np.rint(69 + 12*np.log2(hz/440)).astype(int) % 12
         chroma = np.zeros((len(chunk), 12))
         np.maximum.at(chroma, (rows, pitch), b)
@@ -99,8 +109,8 @@ def _preview_chords(stereo, check):
         if end < len(labels) and labels[end] == label:
             continue
         if label >= 0 and end-first >= 2:
-            events.append({'start': first*hop / DECODE_RATE,
-                           'end': min(len(signal), end*hop) / DECODE_RATE,
+            events.append({'start': first*hop / rate,
+                           'end': min(len(signal), end*hop) / rate,
                            'chord': ROOTS[label//2] + (':min' if label % 2 else ':maj')})
         first = end
     return events
@@ -150,6 +160,70 @@ def selection(studio, revision, job_id='', stem=''):
     return source, valid, owned_job
 
 
+def _direct_wave(source, check):
+    """Read bounded PCM blocks once for stereo peaks, Quick audio and SHA-256."""
+    from .quick_chords import _reduce_wave
+    with source.open('rb') as stream:
+        try:
+            reader = wave.open(stream, 'rb')
+        except (EOFError, wave.Error):
+            return None
+        with reader:
+            channels, width, rate, frames = reader.getparams()[:4]
+            if (channels not in (1, 2) or width != 2 or not 8000 <= rate <= 96000
+                    or not 0 < frames <= rate * min(MAX_SECONDS, 600)):
+                return None
+            # wave leaves the stream at the first sample, including when
+            # metadata precedes the data chunk. Include all metadata in the hash.
+            header = stream.tell()
+            if header > 65536:
+                return None
+            stream.seek(0)
+            digest = hashlib.sha256(stream.read(header))
+            count = min(frames, MAX_PEAKS)
+            edges = np.arange(count+1, dtype=np.int64)*frames//count
+            lows = np.full((channels, count), 32767, dtype=np.int16)
+            highs = np.full_like(lows, -32768)
+
+            def accumulate(start, data):
+                digest.update(data)
+                samples = np.frombuffer(data, dtype='<i2').reshape(-1, channels).T.copy()
+                first = edges.searchsorted(start, side='right') - 1
+                end = edges.searchsorted(start + samples.shape[1])
+                offsets = edges[first:end] - start
+                offsets[0] = 0
+                # A bin crossing a filter block boundary contributes twice.
+                for op, peaks in ((np.minimum, lows), (np.maximum, highs)):
+                    target = peaks[:, first:end]
+                    op(target, op.reduceat(samples, offsets, axis=1), out=target)
+
+            # One block in flight keeps memory bounded and overlaps the
+            # reduction with the filter without changing summation order.
+            pending = None
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                def consume(start, data):
+                    nonlocal pending
+                    if pending is not None:
+                        pending.result()
+                    pending = pool.submit(accumulate, start, data)
+
+                audio = _reduce_wave(reader, check, consume)
+                pending.result()
+            while tail := stream.read(1024*1024):
+                check()
+                digest.update(tail)
+            signal, hz, duration = audio
+            signal.flags.writeable = False
+            preview = _preview_signal(signal, check, hz, round(hz/4), 1024)
+            peaks = np.stack((lows, highs), axis=-1) / 32768.
+            if channels == 1:
+                peaks = np.repeat(peaks, 2, axis=0)
+            return dict(sourceSampleRate=rate, sourceChannels=channels, sourceBits=16,
+                        sourceEncoding='pcm', duration=duration, decodeRate=rate,
+                        channels=2, peaks=np.round(peaks, 6).tolist(), chordPreview=preview,
+                        _prepared=(digest.hexdigest(), audio))
+
+
 class _ExtraOutputUnavailable(Exception):
     pass
 
@@ -162,6 +236,11 @@ class Waveforms:
         self.slots = threading.BoundedSemaphore(2)
         self.closed = threading.Event()
         self._prepared = None
+
+    def latest_pcm(self):
+        """Snapshot immutable audio. The caller must verify the digest before use."""
+        with self.lock:
+            return self._prepared
 
     def prepared_pcm(self, checksum):
         """One private recording, matched to the freshly pinned source bytes."""
@@ -223,6 +302,10 @@ class Waveforms:
             self.slots.release()
 
     def _decode(self, source, valid):
+        if source.suffix.lower() == '.wav' and source.stat().st_size <= 64 * 1024**2:
+            direct = _direct_wave(source, lambda: self._check(valid))
+            if direct is not None:
+                return direct
         # Decode compressed audio once. Keep at most ten minutes (2.65 MB)
         # of signed mono samples. No chord analysis is needed to fill this slot.
         if (os.name == 'posix' and source.suffix.lower() in
@@ -272,7 +355,12 @@ class Waveforms:
                         raise ValueError('Choose a recording up to two hours long.')
                     if shutil.disk_usage(tempfile.gettempdir()).free < DISK_RESERVE:
                         raise ValueError('Free some disk space before loading the waveform.')
-                    time.sleep(.025)
+                    # Wake as soon as the decoder exits instead of always
+                    # paying the rest of a polling interval on short songs.
+                    try:
+                        process.wait(timeout=.025)
+                    except subprocess.TimeoutExpired:
+                        pass
                 self._check(valid)
                 if process.returncode:
                     if mono is not None:

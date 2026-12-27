@@ -44,33 +44,42 @@ def _pcm_wave(path, check):
             return None
         if not size or size > MAX_SECONDS * rate:
             raise ValueError('Choose a nonempty recording up to two hours long.')
-        step = round(rate / 2205)
-        # Keep a filter halo across reads. The centre of the low-pass kernel
-        # is aligned with the first input frame in each decimation interval.
-        kernel = np.hanning(4 * step + 1)
-        weights = np.repeat(kernel / (32768 * channels * kernel.sum()), channels).astype(np.float32)
-        stride = channels * step
-        block = step * 32768
-        output = np.empty((size+step-1)//step, dtype=np.float32)
-        halo = bytes(2 * stride * 2)
-        offset = 0
-        for start in range(0, size, block):
-            check()
-            count = min(block, size-start)
-            data = reader.readframes(count)
-            if len(data) != count * channels * 2:
-                raise ValueError('The WAV file is incomplete.')
-            data = halo + data
-            if start + count == size:
-                data += bytes(2 * stride * 2)
-            samples = np.frombuffer(data, dtype='<i2')
-            windows = np.lib.stride_tricks.sliding_window_view(samples, len(weights))[::stride]
-            np.einsum('ij,j->i', windows, weights, dtype=np.float32, out=output[offset:offset+len(windows)])
-            offset += len(windows)
-            halo = data[len(windows)*stride*2:]
-        if offset != len(output):
-            raise ValueError('Incomplete waveform conversion.')
-        return output, rate / step, size / rate
+        return _reduce_wave(reader, check)
+
+
+def _reduce_wave(reader, check, consume=None):
+    """Feed optional envelope work from the very same blocks as the FIR."""
+    channels, _, rate, size = reader.getparams()[:4]
+    step = round(rate / 2205)
+    # Keep a filter halo across reads. The centre of the low-pass kernel
+    # is aligned with the first input frame in each decimation interval.
+    kernel = np.hanning(4 * step + 1)
+    weights = np.repeat(kernel / (32768 * channels * kernel.sum()), channels).astype(np.float32)
+    stride = channels * step
+    block = step * 32768
+    output = np.empty((size+step-1)//step, dtype=np.float32)
+    halo = bytes(2 * stride * 2)
+    offset = 0
+    for start in range(0, size, block):
+        check()
+        count = min(block, size-start)
+        data = reader.readframes(count)
+        if len(data) != count * channels * 2:
+            raise ValueError('The WAV file is incomplete.')
+        if consume is not None:
+            consume(start, data)
+        data = halo + data
+        if start + count == size:
+            data += bytes(2 * stride * 2)
+        # Convert each sample once, before overlapping the filter windows.
+        samples = np.frombuffer(data, dtype='<i2').astype(np.float32)
+        windows = np.lib.stride_tricks.sliding_window_view(samples, len(weights))[::stride]
+        np.einsum('ij,j->i', windows, weights, dtype=np.float32, out=output[offset:offset+len(windows)])
+        offset += len(windows)
+        halo = data[len(windows)*stride*2:]
+    if offset != len(output):
+        raise ValueError('Incomplete waveform conversion.')
+    return output, rate / step, size / rate
 
 
 def _classify(frames, rate):
@@ -153,7 +162,6 @@ def _mono_samples(data):
 
 
 class QuickAnalyzer(Analyzer):
-    prepared_pcm = None
 
     def _decode(self, path):
         pcm = _pcm_wave(path, self.check)
@@ -186,10 +194,20 @@ class QuickAnalyzer(Analyzer):
         started = time.perf_counter()
         checksum = self._source_digest(source)
         progress('Finding chords…')
-        if self.prepared_pcm is not None and self.prepared_pcm[0] == checksum:
-            signal, rate, duration = _mono_samples(self.prepared_pcm[1])
-        else:
-            signal, rate, duration = self._decode(source)
+        return self._result(source, checksum, self._decode(source), started)
+
+    def analyze_prepared(self, source, checksum, prepared, progress):
+        """The worker has just hashed the open file. Never reopen it by name."""
+        started = time.perf_counter()
+        self.check()
+        if prepared[0] != checksum:
+            raise ValueError('The prepared samples belong to a different recording.')
+        progress('Finding chords…')
+        audio = prepared[1]
+        return self._result(source, checksum, _mono_samples(audio) if isinstance(audio, bytes) else audio, started)
+
+    def _result(self, source, checksum, audio, started):
+        signal, rate, duration = audio
         events = timeline(signal, rate, duration, self.check)
         self.check()
         bins = np.linspace(0, len(signal), min(len(signal), 1024), endpoint=False, dtype=int)
