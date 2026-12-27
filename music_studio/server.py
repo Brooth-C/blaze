@@ -207,7 +207,8 @@ class Studio:
         self.piano_speed = piano_speed
 
     def analyze(self, selected):
-        if selected not in ('major_minor', 'extended', 'refined', 'powerful'):
+        quick = self.presentation == 'mac' and selected == 'quick'
+        if not quick and selected not in ('major_minor', 'extended', 'refined', 'powerful'):
             raise ValueError('Choose an installed recognition model.')
         with self.lock:
             if self.closed:
@@ -234,6 +235,8 @@ class Studio:
             self.analysis_cancel = cancel
             task = {'sourceName': name, 'sourceRevision': self.source_revision, 'status': 'running',
                     'phase': 'chords', 'chordsReady': False, 'error': None}
+            if quick:
+                task['quick'] = True
             self.state.update(busy=True, progress='Opening the local recognition model…', error=None, analysisTask=task)
 
             self._notify_analysis()
@@ -328,7 +331,10 @@ class Studio:
                     next_stage('model_verification')
                     candidate = (os.environ.get('BLAZE_EXPERIMENTAL_CHORDMINI_DIR')
                                  if self.presentation == 'mac' and selected == 'powerful' else None)
-                    if candidate:
+                    if quick:
+                        from .quick_chords import QuickAnalyzer, QuickBundle
+                        bundle = QuickBundle()
+                    elif candidate:
                         from .chordmini import ChordMiniBundle, ChordMiniAnalyzer
                         bundle = ChordMiniBundle(candidate)
                     else:
@@ -353,8 +359,9 @@ class Studio:
                     cache_hit = result is not None
                     if result is None:
                         next_stage('inference')
-                        analyzer = (ChordMiniAnalyzer if candidate else Analyzer)(bundle, self.ffmpeg)
-                        if self.presentation == 'mac' and not candidate:
+                        analyzer_type = QuickAnalyzer if quick else ChordMiniAnalyzer if candidate else Analyzer
+                        analyzer = analyzer_type(bundle, self.ffmpeg)
+                        if self.presentation == 'mac' and not candidate and not quick:
                             analyzer.chords_ready = publish_chords
                             analyzer.rhythm_backend = rhythm_backend
                             # Match byte content and model versions, never a filename

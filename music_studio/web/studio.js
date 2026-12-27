@@ -130,10 +130,12 @@ async function refresh(afterAnalysis){
 }
 async function importFile(file){if(!file||analysisBlocksSelection()||importing)return;window.BlazeDesktop?.cancelPreparation();try{importing=true;$('import').disabled=true;$('error').hidden=true;$('status').textContent='Reading your file into the local workspace…';media.pause();media.removeAttribute('src');media.load();const response=await fetch('/api/import',{method:'POST',headers:{'X-Blaze-Token':token,'X-File-Name':encodeURIComponent(file.name)},body:file});const answer=await response.json();if(!response.ok)throw Error(answer.error);sourceName='';lastResultId='';applyResult(null);await refresh();}catch(error){failure(error);}finally{importing=false;$('import').value='';$('import').disabled=analysisBlocksSelection();}}
 $('import').onchange=event=>importFile(event.target.files[0]);
-let analysisRequested=false,analysisRequestRevision;
-$('analyze').onclick=async()=>{
+let analysisRequested=false,analysisRequestRevision,requestedModel;
+$('analyze').onclick=()=>startAnalysis($('model').value);
+async function startAnalysis(model){
     if(busy||analysisRequested||!sourceName)return;
-    const model=$('model').value,revision=sourceRevision;
+    const revision=sourceRevision;
+    requestedModel=model;
     analysisRequested=true;analysisRequestRevision=revision;
     $('analyze').disabled=true;
     try{
@@ -145,11 +147,11 @@ $('analyze').onclick=async()=>{
     }catch(error){
         if(revision===sourceRevision)failure(error);
     }finally{
-        analysisRequested=false;analysisRequestRevision=undefined;
+        analysisRequested=false;analysisRequestRevision=undefined;requestedModel=undefined;
         if(macPresentation&&!busy)window.dispatchEvent(new Event('blaze-mac-practice-state-changed'));
         $('analyze').disabled=busy||!sourceName;
     }
-};
+}
 $('cancel').onclick=()=>api('/api/cancel',{}).catch(failure);
 $('play').onclick=()=>{if(!sourceName)return;$('error').hidden=true;return media.paused?media.play().catch(failure):media.pause();};
 $('previous').onclick=()=>{if(!result)return seek(media.currentTime-10);const index=Math.max(0,current-(current>=0&&media.currentTime-result.chords[current].start<.3?1:0));seekChord(result.chords[index]);};

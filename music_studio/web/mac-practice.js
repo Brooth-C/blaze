@@ -14,7 +14,7 @@
     <section class="practice-passage" aria-label="Song passage"><div class="practice-wave-heading"><span id="practice-mode-label">Original recording</span><span id="practice-wave-status"></span></div><div id="practice-wave-area" class="practice-wave-area"><canvas id="practice-wave" role="slider" tabindex="0" aria-label="Song waveform. Click to seek; shift-drag to loop a passage." aria-valuemin="0" aria-valuemax="100"></canvas><div id="practice-loop-range" class="practice-loop-range" hidden></div><div id="practice-playhead" class="practice-playhead" aria-hidden="true"></div><span id="practice-wave-empty">Reading waveform…</span></div><div class="practice-wave-times"><span>0:00</span><span id="practice-song-duration">0:00</span></div>
      <div class="practice-loop-tools"><div class="practice-loop-points"><button id="practice-set-a">Set A <span id="practice-a-value">—</span></button><button id="practice-set-b">Set B <span id="practice-b-value">—</span></button></div><button id="practice-loop-toggle" aria-pressed="false">Loop passage</button><button id="practice-clear-loop" class="practice-quiet">Clear</button><span id="practice-loop-hint" title="Set A and B at the playback position, or hold Shift and drag on the waveform.">Shift-drag to loop</span></div>
     </section>
-    <section class="practice-chords" aria-labelledby="practice-chords-heading"><div class="practice-section-heading"><h2 id="practice-chords-heading">Chord guide</h2><span id="practice-key-tempo"></span><button id="practice-analyze" class="practice-quiet">Analyse chords</button></div><p id="practice-chord-help" role="status">Analyse this song to follow its chords while you play.</p><div id="practice-analysis-progress" class="practice-analysis-progress" role="progressbar" aria-label="Analysing chords" aria-describedby="practice-chord-help" hidden><span aria-hidden="true"></span></div><div class="practice-chord-pair"><button id="practice-current-chord" class="practice-chord"><span>Current</span><strong aria-live="polite">—</strong><small>Not analysed</small></button><button id="practice-next-chord" class="practice-chord"><span>Up next</span><strong>—</strong><small>Not analysed</small></button></div></section>
+    <section class="practice-chords" aria-labelledby="practice-chords-heading"><div class="practice-section-heading"><h2 id="practice-chords-heading">Chord guide</h2><span id="practice-key-tempo"></span><div class="practice-recognition"><button id="practice-quick" class="practice-quiet" title="Find common chords and key without detecting rhythm">Quick chords</button><button id="practice-analyze" class="practice-quiet">Full analysis</button></div></div><p id="practice-chord-help" role="status">Analyse this song to follow its chords while you play.</p><div id="practice-analysis-progress" class="practice-analysis-progress" role="progressbar" aria-label="Analysing chords" aria-describedby="practice-chord-help" hidden><span aria-hidden="true"></span></div><div class="practice-chord-pair"><button id="practice-current-chord" class="practice-chord"><span>Current</span><strong aria-live="polite">—</strong><small>Not analysed</small></button><button id="practice-next-chord" class="practice-chord"><span>Up next</span><strong>—</strong><small>Not analysed</small></button></div></section>
    </div>
    <section class="practice-saved" aria-labelledby="practice-saved-heading"><div class="practice-section-heading"><h2 id="practice-saved-heading">Saved practices</h2><button id="practice-save" class="practice-quiet" disabled>Save practice</button></div><p id="practice-save-status" role="status"></p><div id="practice-sessions" role="group" aria-label="Saved practices"></div></section>
   </div>
@@ -75,6 +75,7 @@
  $('set-b').onclick=()=>{const end=Number(player.currentTime)||0;if(a===null)a=0;if(end<=a+.05){error='Set B after A.';update();return;}b=end;applyLoop(true);};
  $('loop-toggle').onclick=()=>applyLoop(!state.loop);
  $('clear-loop').onclick=()=>{a=b=null;cmd.clearLoop();changed();update();};
+ $('quick').onclick=run(()=>cmd.quickChords());
  $('analyze').onclick=run(()=>state.analysisBusy?cmd.cancelAnalysis():cmd.analyze());
  for(const mode of ['piano','detected'])$('guide-'+mode).onclick=()=>{guideMode=mode;renderChords();};
  $('preparation-details').onclick=run(()=>window.BlazeMacStems.open());
@@ -268,7 +269,9 @@
   const known=guide?.chords?.length?guide.chords:state.practiceChords?.length?state.practiceChords:state.chords||[];
   const recognizing=state.analysisStarting||(state.analysisBusy&&state.analysisTask?.phase==='chords'&&
    state.analysisTask.sourceRevision===sourceRevision);
-  const sketch=!known.length&&recognizing&&state.selected==='source'&&
+  const quick=guide?.engine_version==='quick1';
+  const quickRunning=state.quickRequested||(state.analysisBusy&&state.analysisTask?.quick);
+  const sketch=!quickRunning&&!known.length&&recognizing&&state.selected==='source'&&
    state.peaks?.sourceRevision===sourceRevision&&state.peaks.chordPreview?.length>0;
   const candidate=sketch?state.peaks.chordPreview:known;
   const beats=guide?.beats||noBeats;
@@ -280,21 +283,24 @@
   paintPrepareCue(cue);
   const key=guide?.key||state.key,tempo=guide?.tempo_bpm||guide?.tempo||state.tempo;
   const keyLabel=key&&key!=='—'?key.replace(/^([A-G][#b]?)/,note=>roots[(pitch(note)+transposeValue+12)%12]):'';
-  const details=events.length?[keyLabel,tempo?Math.round(tempo)+' BPM':''].filter(Boolean).join(' · '):'';text($('key-tempo'),details);
+  const details=events.length?[quick?'Quick chords':'',keyLabel,tempo?Math.round(tempo)+' BPM':''].filter(Boolean).join(' · '):'';text($('key-tempo'),details);
   const task=state.analysisTask,guideId=guide?.analysisId||guide?.analysis_id;
   const matchingTask=task?.analysisId&&guideId?task.analysisId===guideId:task?.sourceRevision===sourceRevision;
   const findingRhythm=state.analysisBusy&&matchingTask&&task?.phase==='rhythm'&&task.chordsReady&&events.length;
   const provisional=guide?.analysis_stage==='chords';
   const canFinish=provisional&&matchingTask&&task?.canResumeRhythm;
   const readyMessage=provisional?(guide.rhythm_status==='failed'?'Chords ready · Rhythm unavailable':guide.rhythm_status==='cancelled'?'Chords ready · Rhythm stopped':'Chords ready · Timing not refined'):'';
-  text($('chord-help'),sketch?'Preview · Checking chords…':findingRhythm?'Chords ready · Finding rhythm…':state.analysisBusy?'Analysing '+(task?.sourceName||'your recording')+'…':events.length?readyMessage:'Analyse to see the chords.');
+  text($('chord-help'),sketch?'Preview · Checking chords…':findingRhythm?'Chords ready · Finding rhythm…':state.analysisBusy?'Analysing '+(task?.sourceName||'your recording')+'…':events.length?readyMessage:'');
+  prop($('key-tempo'),'title',quick?'Quick chords skips beat detection. Use Full analysis for rhythm and a wider range of chords.':'');
   prop($('chord-help'),'title',sketch?'Estimated major and minor chords. The full guide will replace this preview.':provisional?'Chord timing will be refined when rhythm analysis finishes.':'');
   const analysingThisSong=!!state.analysisBusy&&task?.sourceRevision===sourceRevision;
   prop($('analysis-progress'),'hidden',!analysingThisSong);
   attr($('analysis-progress'),'aria-label',findingRhythm?'Finding rhythm. Chords are ready.':'Analysing chords');
   attr($('analysis-progress'),'data-phase',findingRhythm?'rhythm':'chords');
   attr(chordSection,'data-analysis-stage',sketch?'preview':provisional?'chords':'complete');
-  text($('analyze'),findingRhythm?'Stop rhythm':state.analysisBusy?'Cancel analysis':canFinish?'Finish rhythm':events.length?'Analyse again':'Analyse chords');prop($('analyze'),'disabled',!hasSong());
+  prop($('quick'),'hidden',!!known.length||state.analysisBusy||state.selected!=='source');
+  prop($('quick'),'disabled',!hasSong()||state.analysisStarting);
+  text($('analyze'),findingRhythm?'Stop rhythm':state.analysisBusy?'Cancel analysis':canFinish?'Finish rhythm':events.length&&!quick?'Analyse again':'Full analysis');prop($('analyze'),'disabled',!hasSong());
  }
  function drawWave(){
   const canvas=$('wave'),width=canvas.clientWidth,height=canvas.clientHeight,dpr=devicePixelRatio||1,data=state.peaks;
