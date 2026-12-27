@@ -1,5 +1,7 @@
 # Mac chord recognition performance
 
+For Quick chords and full analysis timings on new recordings, see the [Quick chords benchmarks](MAC-QUICK-CHORDS.md).
+
 See the [updated full guide and rhythm retry measurements](MAC-CHORD-RETRY.md) for the latest test build.
 
 For the comparison against 0.19.13, see the [Practice chord finder speed report](MAC-CHORD-LATENCY.md).
