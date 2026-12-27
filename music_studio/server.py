@@ -60,6 +60,7 @@ class Studio:
         self.worker = None
         self.analysis_cancel = threading.Event()
         self.analysis_results = OrderedDict()
+        self.interrupted_chords = None
         self.result_identity = None
         self.analysis_aliases = {}
         self.closed = False
@@ -105,6 +106,9 @@ class Studio:
             if state.get('analysisTask'):
                 state['analysisTask'] = dict(state['analysisTask'])
             if self.presentation == 'mac':
+                if self.interrupted_chords is not None and state.get('analysisTask'):
+                    if state['analysisTask'].get('analysisId') == self.interrupted_chords[0]:
+                        state['analysisTask']['canResumeRhythm'] = True
                 state['analysisRevision'] = self.analysis_revision
                 state['rhythmBackend'] = self.rhythm_backend
                 state['pianoSpeed'] = self.piano_speed
@@ -203,7 +207,8 @@ class Studio:
         self.piano_speed = piano_speed
 
     def analyze(self, selected):
-        if selected not in ('major_minor', 'extended', 'refined', 'powerful'):
+        quick = self.presentation == 'mac' and selected == 'quick'
+        if not quick and selected not in ('major_minor', 'extended', 'refined', 'powerful'):
             raise ValueError('Choose an installed recognition model.')
         with self.lock:
             if self.closed:
@@ -226,10 +231,16 @@ class Studio:
             # where in-place rewrites can have indistinguishable timestamps.
             known_result = self.analysis_results.get(source_key)
             defer_copy = pinned is not None and known_result is not None and known_result.get('analysis_stage') != 'chords'
+            # Keep an immutable reference while another waveform may replace
+            # the single prepared slot. Only a fresh SHA-256 match permits reuse.
+            prepared = self.waveforms.latest_pcm() if quick and self.waveforms is not None else None
+            defer_copy = defer_copy or prepared is not None
             cancel = threading.Event()
             self.analysis_cancel = cancel
             task = {'sourceName': name, 'sourceRevision': self.source_revision, 'status': 'running',
                     'phase': 'chords', 'chordsReady': False, 'error': None}
+            if quick:
+                task['quick'] = True
             self.state.update(busy=True, progress='Opening the local recognition model…', error=None, analysisTask=task)
 
             self._notify_analysis()
@@ -247,7 +258,7 @@ class Studio:
                 result = None
                 error = None
                 cancelled = False
-                bundle = None
+                bundle = analyzer = None
                 cache_hit = False
                 preview_result = None
                 first_chords_seconds = None
@@ -324,7 +335,10 @@ class Studio:
                     next_stage('model_verification')
                     candidate = (os.environ.get('BLAZE_EXPERIMENTAL_CHORDMINI_DIR')
                                  if self.presentation == 'mac' and selected == 'powerful' else None)
-                    if candidate:
+                    if quick:
+                        from .quick_chords import QuickAnalyzer, QuickBundle
+                        bundle = QuickBundle()
+                    elif candidate:
                         from .chordmini import ChordMiniBundle, ChordMiniAnalyzer
                         bundle = ChordMiniBundle(candidate)
                     else:
@@ -340,7 +354,8 @@ class Studio:
                     with self.lock:
                         task['analysisId'] = identity
                     result = self.store.load(identity)
-                    if result is None and defer_copy:
+                    reuse = prepared is not None and prepared[0] == checksum
+                    if result is None and defer_copy and not reuse:
                         next_stage('preparation')
                         stream.seek(0)
                         if prepare_recording(pinned) != checksum:
@@ -349,11 +364,20 @@ class Studio:
                     cache_hit = result is not None
                     if result is None:
                         next_stage('inference')
-                        analyzer = (ChordMiniAnalyzer if candidate else Analyzer)(bundle, self.ffmpeg)
-                        if self.presentation == 'mac' and not candidate:
+                        analyzer_type = QuickAnalyzer if quick else ChordMiniAnalyzer if candidate else Analyzer
+                        analyzer = analyzer_type(bundle, self.ffmpeg)
+                        if self.presentation == 'mac' and not candidate and not quick:
                             analyzer.chords_ready = publish_chords
                             analyzer.rhythm_backend = rhythm_backend
-                        if pinned:
+                            # Match byte content and model versions, never a filename
+                            # or timestamp. A partial result cannot satisfy Store.load.
+                            with self.lock:
+                                interrupted = self.interrupted_chords
+                                self.interrupted_chords = None
+                            if interrupted is not None and interrupted[0] == identity:
+                                analyzer.checkpoint = interrupted[1]
+                            del interrupted
+                        if pinned and not reuse:
                             # This private copy was hashed while being written above.
                             stamp = pinned.stat()
                             analyzer.verified_input = (pinned,
@@ -364,7 +388,10 @@ class Studio:
                         if cancel.is_set():
                             analyzer.cancel()
                         analyzer.check()
-                        result = analyzer.analyze(pinned or source, progress)
+                        if reuse:
+                            result = analyzer.analyze_prepared(pinned, checksum, prepared, progress)
+                        else:
+                            result = analyzer.analyze(pinned or source, progress)
                         check()
                         next_stage('save')
                         result = self.store.save(result)
@@ -389,6 +416,12 @@ class Studio:
                     # Keep busy until cleanup is complete. A new job can never
                     # have its analyzer/progress cleared by an older worker.
                     with self.lock:
+                        if preview_result is not None and (cancelled or error) and not self.closed:
+                            checkpoint = getattr(analyzer, 'checkpoint', None)
+                            if checkpoint is not None:
+                                self.interrupted_chords = (identity, checkpoint)
+                        elif not cancelled and not error:
+                            self.interrupted_chords = None
                         self.analyzer = None
                         self.state['busy'] = False
                         current_key = None
@@ -455,6 +488,7 @@ class Studio:
     def close(self):
         with self.lock:
             self.closed = True
+            self.interrupted_chords = None
             self._notify_analysis()
         self.cancel_analysis()
         if self.waveforms:
@@ -853,6 +887,8 @@ def create_server(studio, port=0):
                         with studio.lock:
                             prepared = manager.prepare(body)
                             prepared['sourceRevision'] = studio.source_revision
+                            if studio.presentation == 'mac' and callable(getattr(manager, 'wait_status', None)):
+                                prepared['canWait'] = True
                         self.json(prepared)
                     elif path == '/api/discovery-select':
                         with studio.lock:
@@ -946,6 +982,8 @@ def create_server(studio, port=0):
                         studio.state['result'] = studio.store.edit_rhythm(studio.state['result'], body.get('correction'))
                         studio._notify_analysis()
                 elif path == '/api/clear-cache':
+                    with studio.lock:
+                        studio.interrupted_chords = None
                     studio.store.clear_cache()
                 else:
                     self.json({'error': 'Not found.'}, 404)

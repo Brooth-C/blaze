@@ -89,6 +89,7 @@ def build(args):
     args.notices.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="downloader-", dir=args.work) as temporary:
         stage = Path(temporary)
+        (stage / "macos_catalogue.py").write_bytes(Path(__file__).with_name("macos_catalogue.py").read_bytes())
         entrypoint = stage / "yt_dlp_entry.py"
         entrypoint.write_text('''import os
 from pathlib import Path
@@ -98,6 +99,9 @@ import tempfile
 
 
 def launch():
+    if sys.argv[1:] == ['--blaze-catalogue']:
+        from macos_catalogue import serve
+        return serve()
     from yt_dlp import main
     main()
 

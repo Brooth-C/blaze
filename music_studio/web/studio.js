@@ -130,11 +130,13 @@ async function refresh(afterAnalysis){
 }
 async function importFile(file){if(!file||analysisBlocksSelection()||importing)return;window.BlazeDesktop?.cancelPreparation();try{importing=true;$('import').disabled=true;$('error').hidden=true;$('status').textContent='Reading your file into the local workspace…';media.pause();media.removeAttribute('src');media.load();const response=await fetch('/api/import',{method:'POST',headers:{'X-Blaze-Token':token,'X-File-Name':encodeURIComponent(file.name)},body:file});const answer=await response.json();if(!response.ok)throw Error(answer.error);sourceName='';lastResultId='';applyResult(null);await refresh();}catch(error){failure(error);}finally{importing=false;$('import').value='';$('import').disabled=analysisBlocksSelection();}}
 $('import').onchange=event=>importFile(event.target.files[0]);
-let analysisRequested=false;
-$('analyze').onclick=async()=>{
+let analysisRequested=false,analysisRequestRevision,requestedModel;
+$('analyze').onclick=()=>startAnalysis($('model').value);
+async function startAnalysis(model){
     if(busy||analysisRequested||!sourceName)return;
-    const model=$('model').value,revision=sourceRevision;
-    analysisRequested=true;
+    const revision=sourceRevision;
+    requestedModel=model;
+    analysisRequested=true;analysisRequestRevision=revision;
     $('analyze').disabled=true;
     try{
         $('error').hidden=true;
@@ -145,10 +147,11 @@ $('analyze').onclick=async()=>{
     }catch(error){
         if(revision===sourceRevision)failure(error);
     }finally{
-        analysisRequested=false;
+        analysisRequested=false;analysisRequestRevision=undefined;requestedModel=undefined;
+        if(macPresentation&&!busy)window.dispatchEvent(new Event('blaze-mac-practice-state-changed'));
         $('analyze').disabled=busy||!sourceName;
     }
-};
+}
 $('cancel').onclick=()=>api('/api/cancel',{}).catch(failure);
 $('play').onclick=()=>{if(!sourceName)return;$('error').hidden=true;return media.paused?media.play().catch(failure):media.pause();};
 $('previous').onclick=()=>{if(!result)return seek(media.currentTime-10);const index=Math.max(0,current-(current>=0&&media.currentTime-result.chords[current].start<.3?1:0));seekChord(result.chords[index]);};
@@ -510,9 +513,10 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
             const answer=await api('/api/discovery-prepare',{item,mode});
             if(generation!==prepareGeneration){if(answer.requestId)api('/api/discovery-cancel',{requestId:answer.requestId}).catch(()=>{});return;}
             prepareRequest=answer.requestId;
+            const wait=macPresentation&&answer.canWait===true;
             for(;;){
                 if(generation!==prepareGeneration)return;
-                const state=await api('/api/discovery?id='+encodeURIComponent(answer.requestId));
+                const state=await api('/api/discovery?id='+encodeURIComponent(answer.requestId)+(wait?'&wait=1':''));
                 if(generation!==prepareGeneration)return;
                 if(state.status==='ready')break;
                 if(state.status==='failed'||state.status==='cancelled'){
@@ -521,7 +525,7 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
                     return;
                 }
                 if(state.progress)setText('playback-message',typeof state.progress==='string'?state.progress:'Preparing '+item.title+'…');
-                await new Promise(resolve=>setTimeout(resolve,350));
+                if(!wait)await new Promise(resolve=>setTimeout(resolve,350));
             }
             if(generation!==prepareGeneration)return;
             const selection=await api('/api/discovery-select',{requestId:prepareRequest,...(window.BlazeMac?{sourceRevision:answer.sourceRevision}:{})});
@@ -684,7 +688,7 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
         if(cached&&cached.expires>performance.now())submitSearch();
         else if(query.length>=2||!query){
             scheduledSearchKey=key;
-            searchTimer=setTimeout(()=>{scheduledSearchKey='';submitSearch();},macPresentation?180:350);
+            searchTimer=setTimeout(()=>{scheduledSearchKey='';submitSearch();},macPresentation?(query.length<4?180:120):350);
         }else{
             if(macPresentation)clearResults();
             setText('explore-status','Keep typing, or press Enter to search.');

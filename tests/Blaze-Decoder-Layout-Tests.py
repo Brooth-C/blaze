@@ -6,10 +6,19 @@ import unittest
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from music_studio.structured import observation_scores, sequence_decode
+from music_studio.structured import _frame_count, observation_scores, sequence_decode
 
 
 class DecoderLayoutTests(unittest.TestCase):
+    def test_exact_aac_boundary_never_creates_zero_length_tail(self):
+        for count in (1, 108, 1292, 6458, 6460, 310000):
+            for delta in (-1, 0, 1):
+                duration = (count * 512 + delta) / 22050
+                frames = _frame_count(duration)
+                self.assertEqual(frames, count + int(delta > 0))
+                self.assertLess((frames - 1)*512/22050, duration)
+                self.assertGreaterEqual(frames*512/22050, duration)
+
     def test_packed_scores_preserve_original_arithmetic_for_quiet_tied_and_normal_inputs(self):
         rng=np.random.default_rng(191)
         widths=(73,13,4,4,3,3)

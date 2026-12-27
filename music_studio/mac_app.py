@@ -333,6 +333,14 @@ def ui_smoke(window, studio, destination, receipt, probe, timeout=900):
         fixture = None
 
         wait_for("window.BlazeMacPractice.snapshot().visible && window.BlazePracticeEngine.snapshot().waveformReady")
+        wait_for("!document.getElementById('practice-quick').disabled && !document.getElementById('practice-quick').hidden")
+        probe.run(window, "document.getElementById('practice-quick').click()")
+        wait_for("!busy && result?.engine_version==='quick1' && result.chords.length>0 && document.getElementById('practice-key-tempo').textContent.includes('Quick chords')")
+        with studio.lock:
+            quick = studio.state['result']
+        if quick['beats'] or not studio.store.load(quick['analysis_id']):
+            raise RuntimeError('Quick chords did not save a standalone guide.')
+        receipt['quick_chords'] = {'saved': True, 'events': len(quick['chords'])}
         probe.run(window, "window.blazePracticeMedia=document.getElementById('media'); document.getElementById('practice-piano').click()")
         wait_for("window.BlazeMacPractice.snapshot().preparing")
         if studio.stems.snapshot()['status'] != 'running':

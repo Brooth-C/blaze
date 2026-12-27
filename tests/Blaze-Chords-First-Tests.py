@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -12,7 +13,7 @@ import wave
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from music_studio.engine import Analyzer, AnalysisCancelled, chord_events
+from music_studio.engine import Analyzer, AnalysisCancelled, CHUNK, chord_events
 from music_studio.store import validate
 
 
@@ -127,6 +128,82 @@ class ChordsFirstTests(unittest.TestCase):
         fixture.rhythm.finish.assert_called_once()
         self.assertEqual(fixture.recognizer.decode.call_count, 2)
         self.assertIs(fixture.baseline_inputs[0], fixture.baseline_inputs[1])
+
+    def test_overlap_runs_independently_and_joins_before_decoding(self):
+        fixture = self.fixture()
+        fixture.recognizer.parallel_folds = True
+        fixture.recognizer.mapped_audio.return_value = fixture.recognizer.features.return_value[1]
+        barrier = threading.Barrier(2, timeout=3)
+        def synchronize(original):
+            def invoke(*args):
+                barrier.wait()
+                return original(*args)
+            return invoke
+        for net in (fixture.bundle.predict, fixture.recognizer.predict_features):
+            net.side_effect = synchronize(net.side_effect)
+        guide = []
+        final = self.run_analysis(fixture, guide.append)
+        self.assertEqual(guide[0]['chords'][0]['chord'], 'C:maj')
+        self.assertEqual(final['chords'][0]['chord'], 'D:min')
+        self.assertLess(fixture.events.index('baseline-closed'), fixture.events.index('decode-initial'))
+
+    def test_mapped_baseline_matches_stream_reads_at_partial_and_exact_boundaries(self):
+        for size in (96, CHUNK//2, CHUNK-1, CHUNK, CHUNK+1, 3*CHUNK//2, 2*CHUNK+127):
+            with self.subTest(samples=size):
+                fixture = self.fixture()
+                pcm = np.arange(size, dtype=np.float32)
+                analyzer = Analyzer(fixture.bundle, 'ffmpeg')
+                scores = analyzer._mapped_baseline(pcm, {})
+                windows = []
+                consumed = 0
+                while consumed < size:
+                    start = max(0, consumed-CHUNK//2)
+                    consumed = min(start+CHUNK, size)
+                    if consumed-start >= 128:
+                        windows.append(pcm[start:consumed])
+                calls = fixture.bundle.predict.call_args_list
+                self.assertEqual(len(calls), len(windows))
+                for call, expected in zip(calls, windows):
+                    np.testing.assert_array_equal(call.args[0], expected)
+                self.assertEqual(len(scores), (size+2047)//2048)
+
+    def test_retry_reuses_predictions_and_recomputes_rhythm(self):
+        fixture = self.fixture()
+        analyzer = Analyzer(fixture.bundle, 'ffmpeg')
+        analyzer.verified_input = (self.source, analyzer.input_stamp(self.source), 'verified')
+        def interrupt(guide):
+            guide['chords'][0]['chord'] = 'E:maj'
+            analyzer.cancel()
+        analyzer.chords_ready = interrupt
+        with patch('music_studio.engine.subprocess.Popen', return_value=fixture.process), \
+                patch('music_studio.engine.RhythmDetector', return_value=fixture.rhythm), \
+                self.assertRaises(AnalysisCancelled):
+            analyzer.analyze(self.source)
+        checkpoint = analyzer.checkpoint
+        self.assertEqual(checkpoint.guide['chords'][0]['chord'], 'C:maj')
+        for with_beats in (False, True):
+            fixture.process.stdout = io.BytesIO(self.payload)
+            fixture.recognizer.mapped_audio.return_value = fixture.recognizer.features.return_value[1]
+            if not with_beats:
+                fixture.rhythm.finish.return_value = {'beats': [], 'tempo_bpm': None}
+            original = fixture.rhythm.finish.side_effect
+            if not with_beats:
+                fixture.rhythm.finish.side_effect = None
+            retry = Analyzer(fixture.bundle, 'ffmpeg')
+            retry.verified_input = analyzer.verified_input
+            retry.checkpoint = checkpoint
+            guides = []
+            retry.chords_ready = guides.append
+            with patch('music_studio.engine.subprocess.Popen', return_value=fixture.process), \
+                    patch('music_studio.engine.RhythmDetector', return_value=fixture.rhythm):
+                result = retry.analyze(self.source)
+            self.assertEqual(guides[0]['chords'][0]['chord'], 'C:maj')
+            self.assertEqual(result['chords'][0]['chord'], 'D:min' if with_beats else 'C:maj')
+            fixture.rhythm.finish.side_effect = original
+        fixture.bundle.predict.assert_called_once()
+        fixture.recognizer.features.assert_called_once()
+        fixture.recognizer.predict_features.assert_called_once()
+        self.assertEqual(fixture.rhythm.finish.call_count, 2)
 
     def test_no_beats_reuses_ensemble_without_ranking_unused_baseline_labels(self):
         fixture = self.fixture()

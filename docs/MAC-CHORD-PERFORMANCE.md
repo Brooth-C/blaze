@@ -1,5 +1,12 @@
 # Mac chord recognition performance
 
+For Quick chords and full analysis timings on new recordings, see the [Quick chords benchmarks](MAC-QUICK-CHORDS.md).
+
+See the [updated full guide and rhythm retry measurements](MAC-CHORD-RETRY.md) for the latest test build.
+
+For the comparison against 0.19.13, see the [Practice chord finder speed report](MAC-CHORD-LATENCY.md).
+It measures time to a visible estimate, time to the full guide and time to rhythm completion separately.
+
 Chord preprocessing and neural inference use different execution paths. The
 baseline CQT graph mixes FP32 resampling with FP64 spectral arithmetic. Running
 it through Core ML adds compilation and partition transfers while much of its

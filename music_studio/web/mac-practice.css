@@ -82,6 +82,13 @@ html[data-presentation=mac] body.practice-workspace-active.mac-player-expanded #
 #practice-workspace .practice-chords { padding:17px 0 22px;border-top:1px solid var(--practice-line); }
 #practice-workspace .practice-section-heading { display:flex;align-items:center;gap:14px;min-height:32px; }
 #practice-workspace h2 { margin:0;font-size:15px;font-weight:600;letter-spacing:-.2px; }
+#practice-workspace .practice-recognition { display:flex;align-items:center;gap:6px;margin-left:auto; }
+#practice-workspace .practice-recognition button { font-size:12px;white-space:nowrap; }
+#practice-workspace #practice-quick { color:var(--practice-ink);background:var(--practice-input);border-color:var(--practice-line); }
+@container (max-width:480px) {
+ #practice-workspace .practice-chords .practice-section-heading { flex-wrap:wrap;gap:4px 8px; }
+ #practice-workspace .practice-recognition button { font-size:11px;padding-inline:7px; }
+}
 #practice-workspace .practice-section-heading>button { margin-left:auto;font-size:12px; }
 #practice-workspace #practice-key-tempo { color:var(--practice-muted);font-size:11px;font-variant-numeric:tabular-nums; }
 #practice-workspace #practice-chord-help { margin:3px 0 14px;color:var(--practice-muted);font-size:12px; }

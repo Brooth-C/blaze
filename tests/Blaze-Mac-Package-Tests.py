@@ -186,6 +186,7 @@ def main():
     assert receipt['transpose']['samePlayer'] and receipt['transpose']['audioUnchanged'] and receipt['transpose']['transpose'] == 1, receipt
     for retired in ('mac-studio.js', 'mac-logic-live.js', 'mac-harmony.js', 'mac-logic-preview.html', 'reference-timeline.css'):
         assert not (resources / 'music_studio/web' / retired).exists(), retired
+    assert receipt['quick_chords']['saved'] and receipt['quick_chords']['events'] > 0, receipt
     assert all(receipt['background_tasks'][key] for key in ('navigation', 'fixture_search', 'chord_analysis', 'separation_active_at_analysis_start')), receipt
     assert receipt['piano']['real_model'] and receipt['piano']['native_playback'], receipt
     practice = receipt['practice']

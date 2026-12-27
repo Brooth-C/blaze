@@ -66,10 +66,13 @@
   volume:value=>{player.volume=Math.max(0,Math.min(1,Number(value)||0));},
   setLoop:(start,end,enabled=true)=>{loopStart=start;loopEnd=end;player.loop=false;if(!enabled){loopStart=loopEnd=null;}updateLoop();},
   clearLoop:()=>{loopStart=loopEnd=null;player.loop=false;updateLoop();},
+  quickChords:()=>startAnalysis('quick'),
   analyze:()=>document.getElementById('analyze').click(),cancelAnalysis:()=>document.getElementById('cancel').click()
  };
  const viewState=()=>({tracks,selected,title:sessionTitle,peaks,duration:duration(),loading,pending,enabled:!!sourceName&&!pending,
   loop:loopEnd!==null,loopStart,loopEnd,analysisBusy:busy,analysisTask,
+  quickRequested:requestedModel==='quick',
+  analysisStarting:analysisRequested&&analysisRequestRevision===sourceRevision,
   messageState:document.getElementById('error').hidden?'status':'error',message:document.getElementById('error').textContent,
   practiceGuide:guide||result,practiceChords:guide?.chords||result?.chords||[],chords:result?.chords||[],key:(guide||result)?.key||'—',tempo:(guide||result)?.tempo_bpm});
  const snapshot=()=>({active:!host.hidden,selectedTrack:selected,tracks:tracks.map(row=>({id:row.id,label:row.label})),waveformReady:!!peaks,sourceRevision:revision,sessionTitle,guideReady:!!(guide||result)?.chords?.length});

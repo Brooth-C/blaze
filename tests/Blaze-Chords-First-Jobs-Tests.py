@@ -1,6 +1,7 @@
 """A blocked rhythm worker must not hide usable chords or cache them as final."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -192,6 +193,39 @@ class ChordsFirstJobsTests(unittest.TestCase):
             self.finish()
         self.assertEqual(state['analysisTask']['status'], 'done')
         self.assertEqual(state['result']['chords'][0]['chord'], 'G:maj')
+
+    def test_interrupted_prediction_reuse_requires_matching_bytes_and_models(self):
+        received = []
+        token = object()
+        class Recognition(self.recognizer()):
+            def analyze(inner, *args):
+                received.append(getattr(inner, 'checkpoint', None))
+                inner.checkpoint = token
+                return super().analyze(*args)
+
+        def run(bundle=BUNDLE, stop=True):
+            self.entered.clear()
+            self.release.clear()
+            with patch('music_studio.server.ModelBundle', return_value=bundle), \
+                    patch('music_studio.server.Analyzer', Recognition):
+                self.start()
+                if stop:
+                    self.studio.cancel_analysis()
+                self.finish()
+
+        run()
+        run()
+        self.assertIs(received[-1], token)
+        stats = self.source.stat()
+        self.source.write_bytes(b'P' + self.source.read_bytes()[1:])
+        os.utime(self.source, ns=(stats.st_atime_ns, stats.st_mtime_ns))
+        run()
+        self.assertIsNone(received[-1])
+        changed = SimpleNamespace(structured=False, metadata={'sha256': 'other'}, manifest=BUNDLE.manifest)
+        run(changed)
+        self.assertIsNone(received[-1])
+        run(stop=False)
+        self.assertIsNone(self.studio.interrupted_chords)
 
     def test_rhythm_failure_keeps_chords_without_caching_partial_result(self):
         with patch('music_studio.server.ModelBundle', return_value=BUNDLE), \

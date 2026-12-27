@@ -210,6 +210,7 @@ class PracticeSessions:
         if not isinstance(result, dict) or not result.get('analysis_id'):
             return None
         return {'analysisId': result['analysis_id'], 'chords': result['chords'],
+                'engine_version': result.get('engine_version'),
                 'key': result.get('key'), 'tempo_bpm': result.get('tempo_bpm'),
                 'beats': result.get('beats', []),
                 'duration': result.get('duration'),
