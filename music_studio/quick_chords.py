@@ -58,7 +58,11 @@ def _reduce_wave(reader, check, consume=None):
     stride = channels * step
     block = step * 32768
     output = np.empty((size+step-1)//step, dtype=np.float32)
-    halo = bytes(2 * stride * 2)
+    # Carry the previous filter window in the same allocation. Read-only
+    # raw blocks stay available to the parallel digest and peak workers.
+    buffer = np.empty(min(block, size)*channels + 6*stride, dtype=np.float32)
+    halo = 2 * stride
+    buffer[:halo] = 0
     offset = 0
     for start in range(0, size, block):
         check()
@@ -68,15 +72,19 @@ def _reduce_wave(reader, check, consume=None):
             raise ValueError('The WAV file is incomplete.')
         if consume is not None:
             consume(start, data)
-        data = halo + data
+        end = halo + count*channels
+        buffer[halo:end] = np.frombuffer(data, dtype='<i2')
         if start + count == size:
-            data += bytes(2 * stride * 2)
-        # Convert each sample once, before overlapping the filter windows.
-        samples = np.frombuffer(data, dtype='<i2').astype(np.float32)
+            buffer[end:end+2*stride] = 0
+            end += 2*stride
+        samples = buffer[:end]
         windows = np.lib.stride_tricks.sliding_window_view(samples, len(weights))[::stride]
         np.einsum('ij,j->i', windows, weights, dtype=np.float32, out=output[offset:offset+len(windows)])
         offset += len(windows)
-        halo = data[len(windows)*stride*2:]
+        if start + count < size:
+            tail = samples[len(windows)*stride:]
+            halo = len(tail)
+            buffer[:halo] = tail
     if offset != len(output):
         raise ValueError('Incomplete waveform conversion.')
     return output, rate / step, size / rate

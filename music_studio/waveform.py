@@ -186,7 +186,6 @@ def _direct_wave(source, check):
             highs = np.full_like(lows, -32768)
 
             def accumulate(start, data):
-                digest.update(data)
                 samples = np.frombuffer(data, dtype='<i2').reshape(-1, channels).T.copy()
                 first = edges.searchsorted(start, side='right') - 1
                 end = edges.searchsorted(start + samples.shape[1])
@@ -199,16 +198,17 @@ def _direct_wave(source, check):
 
             # One block in flight keeps memory bounded and overlaps the
             # reduction with the filter without changing summation order.
-            pending = None
-            with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = ()
+            with ThreadPoolExecutor(max_workers=2) as pool:
                 def consume(start, data):
                     nonlocal pending
-                    if pending is not None:
-                        pending.result()
-                    pending = pool.submit(accumulate, start, data)
+                    for job in pending:
+                        job.result()
+                    pending = (pool.submit(digest.update, data), pool.submit(accumulate, start, data))
 
                 audio = _reduce_wave(reader, check, consume)
-                pending.result()
+                for job in pending:
+                    job.result()
             while tail := stream.read(1024*1024):
                 check()
                 digest.update(tail)
@@ -340,6 +340,9 @@ class Waveforms:
             extra = {}
             if mono is not None:
                 from .quick_chords import mono_output
+                # Only the display stream needs a short resampling filter.
+                # The separately mapped chord stream retains its exact filter.
+                command[-1:-1] = ['-af', f'aresample={DECODE_RATE}:filter_size=12']
                 fd = mono.fileno()
                 command.extend(mono_output(601, f'pipe:{fd}'))
                 extra['pass_fds'] = (fd,)
