@@ -1,0 +1,72 @@
+name: Publish verified Mac 0.19.14 manual download
+on:
+  push:
+    branches: [release/upload-01914]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'Brooth-C/blaze'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify and publish the tested main archive for manual installation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: Brooth-C/blaze
+        run: |
+          set -euo pipefail
+          sha=619d41a948e99c660907ab0d2b7f9955926da90c
+          tag=macos-v0.19.14
+          zip=Blaze-Mac-arm64.zip
+          digest=23708fb866df53df0206852d775a7ec160f5f27f6fc0602e79176d68bf9b5989
+          feed=c5fece029bbf901b9a1903d9daec97e952b161c3ba2ad2d01e137705a2a155ae
+          check_main() {
+            test "$(gh api repos/Brooth-C/blaze/branches/main --jq .commit.sha)" = "$sha"
+            test "$(gh api repos/Brooth-C/blaze/releases/latest --jq .tag_name)" = macos-v0.19.13
+          }
+          check_main
+          gh api repos/Brooth-C/blaze/actions/runs/52131791059 | jq -e --arg sha "$sha" '.event=="push" and .head_branch=="main" and .path==".github/workflows/macos-app.yml" and .head_sha==$sha and .conclusion=="success"'
+          gh run download 52131791059 -n Blaze-Mac-arm64
+          gh release download macos-v0.19.13 -p mac-appcast.xml
+          echo "$digest  $zip" | sha256sum -c
+          echo "$feed  mac-appcast.xml" | sha256sum -c
+          python3 - <<'PY'
+          import plistlib, zipfile, struct, json
+          with zipfile.ZipFile('Blaze-Mac-arm64.zip') as z:
+              assert z.testzip() is None
+              root='Blaze.app/Contents/'
+              p=plistlib.loads(z.read(root+'Info.plist'))
+              m=json.loads(z.read(root+'Resources/licenses/bundle-manifest.json'))
+              assert p['CFBundleVersion']==p['CFBundleShortVersionString']==m['version']=='0.19.14'
+              assert m['architecture']=='arm64' and m['updater']['signed_updates']
+              assert z.getinfo(root+'_CodeSignature/CodeResources').file_size > 0
+              with z.open(root+'MacOS/Blaze') as f:
+                  assert struct.unpack('<II',f.read(8))==(0xfeedfacf,0x0100000c)
+              assert b'practice-quick' in z.read(root+'Resources/music_studio/web/mac-practice.js')
+          PY
+          gh api "repos/Brooth-C/blaze/contents/docs/RELEASE-0.19.14.md?ref=$sha" --jq .content | base64 --decode | tail -n +2 > notes.md
+          cat >> notes.md <<'END'
+          
+          This build is ad-hoc signed and has no Apple notarization. macOS may ask for first-launch approval under **System Settings → Privacy & Security**.
+          
+          **Manual update required.** The Sparkle signing key was unavailable for 0.19.14. The attached feed continues to point to the last signed update, 0.19.8.
+          
+          [macOS 26 build and checks](https://github.com/Brooth-C/blaze/actions/runs/52131791059)
+          END
+          echo >> notes.md
+          echo "Blaze-Mac-arm64.zip SHA-256 \`$digest\`" >> notes.md
+          check_main
+          gh release create "$tag" "$zip" mac-appcast.xml --draft --target "$sha" --title 'Blaze 0.19.14' --notes-file notes.md
+          id=$(gh api repos/Brooth-C/blaze/releases --jq '.[] | select(.draft and .tag_name=="macos-v0.19.14") | .id')
+          verify() {
+            gh api "repos/Brooth-C/blaze/releases/$id" | jq -e --arg sha "$sha" --arg tag "$tag" --argjson draft "$1" --arg zip "$zip" --arg digest "sha256:$digest" --arg feed "sha256:$feed" '.tag_name==$tag and .target_commitish==$sha and .draft==$draft and .prerelease==false and (.assets|length)==2 and any(.assets[]; .name==$zip and .digest==$digest and .size==1205302455 and .state=="uploaded") and any(.assets[]; .name=="mac-appcast.xml" and .digest==$feed and .state=="uploaded")'
+          }
+          verify true
+          check_main
+          gh api "repos/Brooth-C/blaze/releases/$id" -X PATCH -F draft=false -F prerelease=false -f make_latest=true --silent
+          verify false
+          test "$(gh api repos/Brooth-C/blaze/releases/latest --jq .tag_name)" = "$tag"
+          test "$(gh api "repos/Brooth-C/blaze/git/ref/tags/$tag" --jq .object.sha)" = "$sha"
+          curl -fLsS --retry 3 "https://github.com/Brooth-C/blaze/releases/download/$tag/$zip" | sha256sum | grep -F "$digest"
