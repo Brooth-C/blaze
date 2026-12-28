@@ -211,6 +211,7 @@ class MacNavigation:
         self.modal = self.has_media = self.busy = False
         self.appearance = self.selected = None
         self.import_request = self.focus_search_request = 0
+        self.youtube_sheet = None
         self.panel = None
         self.importing = False
         self.studio_workspace = False
@@ -337,6 +338,45 @@ class MacNavigation:
             self.import_file()
         elif action not in ('play', 'previous', 'next', 'open-player') or self.has_media:
             self._evaluate(action_script(action))
+
+    def watch_youtube(self, discovery, identity):
+        """Validate before queuing and again on the main thread before showing."""
+        discovery.denied_video(identity)
+        from PyObjCTools import AppHelper
+        AppHelper.callAfter(self._show_youtube, discovery, identity)
+
+    def _show_youtube(self, discovery, identity):
+        if self.stopped or self.youtube_sheet or not self.native or self.native.attachedSheet():
+            return
+        import AppKit
+        from music_studio.mac_youtube import player_sheet
+        try:
+            video = discovery.denied_video(identity)
+        except ValueError:
+            return
+        try:
+            sheet = player_sheet(video)
+        except Exception:
+            self._evaluate("window.BlazeDesktop.playbackError(Error('YouTube player unavailable. Try your browser.'))")
+            return
+        self.youtube_sheet = sheet
+
+        def complete(response):
+            self.youtube_sheet = None
+            player = sheet.accessoryView()
+            player.stopLoading()
+            player.loadHTMLString_baseURL_('', None)
+            sheet.setAccessoryView_(None)
+            if not self.stopped and response == AppKit.NSAlertSecondButtonReturn:
+                def launch():
+                    try:
+                        discovery.open_youtube(identity)
+                    except ValueError:
+                        from PyObjCTools import AppHelper
+                        AppHelper.callAfter(self._evaluate, "window.BlazeDesktop.playbackError(Error('Select the video again.'))")
+                threading.Thread(target=launch, name='BlazeOpenYouTube', daemon=True).start()
+
+        sheet.beginSheetModalForWindow_completionHandler_(self.native, complete)
 
     def import_file(self):
         """Paths stay native; an asynchronous sheet avoids blocking the bridge."""
@@ -482,6 +522,8 @@ class MacNavigation:
 
     def stop(self):
         self.stopped = True
+        if self.youtube_sheet:
+            self.native.endSheet_(self.youtube_sheet.window())
         if self.panel is not None:
             self.panel.cancel_(None)
             self.panel = None

@@ -420,30 +420,47 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
     };
     function clearPlaybackError(){
         if(preparing)return;
-        $('open-youtube')?.remove();
+        $('playback-actions')?.remove();
         $('playback-status').hidden=true;$('now-error').hidden=true;
     }
     function playerError(error){
-        $('open-youtube')?.remove();
+        $('playback-actions')?.remove();
         $('playback-status').hidden=false;setText('playback-message',errorText(error));
         $('prepare-cancel').hidden=false;$('prepare-cancel').textContent='Dismiss';
         $('now-error').hidden=false;setText('now-error',errorText(error));
     }
-    function offerYouTube(requestId){
-        const button=document.createElement('button');
-        button.id='open-youtube';button.textContent='Open in YouTube';
-        button.onclick=async event=>{
-            if(!event.isTrusted||button.disabled||!button.isConnected)return;
-            button.disabled=true;
-            try{
-                await api('/api/discovery-open-youtube',{requestId});
-                if(button.isConnected)clearPlaybackError();
-            }catch(error){if(button.isConnected)playerError(error);}
+    function offerYouTube(requestId,item,openStudio,cachedAudio){
+        const actions=document.createElement('div');
+        actions.id='playback-actions';
+        const add=(id,label,action)=>{
+            const button=document.createElement('button');
+            button.id=id;button.textContent=label;
+            button.onclick=async event=>{
+                if(!event.isTrusted||button.disabled||!button.isConnected)return;
+                button.disabled=true;
+                try{await action();}
+                catch(error){if(actions.isConnected)setText('playback-message',errorText(error));}
+                finally{button.disabled=false;}
+            };
+            actions.append(button);
         };
+        if(openStudio)setText('playback-message',$('playback-message').textContent+' Open a local file to practise.');
+        if(cachedAudio)add('play-cached-audio','Play saved audio',()=>prepareItem(item,false,true,true));
+        add('practice-local','Open file…',()=>window.BlazeMac.action('import'));
+        if(document.body.dataset.nativeWindow==='true'){
+            add('watch-youtube','Watch here',async()=>{
+                media.pause();
+                await api('/api/discovery-watch',{requestId});
+            });
+        }
+        add('open-youtube','Open in YouTube',async()=>{
+            await api('/api/discovery-open-youtube',{requestId});
+            if(actions.isConnected){media.pause();clearPlaybackError();}
+        });
         // Keep the action visible even when the compact Now Playing panel is full.
         if($('now-dialog').open)document.body.append($('playback-status'));
         $('now-error').hidden=true;
-        $('prepare-cancel').before(button);
+        $('prepare-cancel').before(actions);
     }
     function updatePlayer(){
         const hasMedia=!!sourceName;
@@ -502,14 +519,14 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
     function cancelPage(){pendingPageKey='';clearTimeout(pageTimer);if(pageRequest)api('/api/discovery-cancel',{requestId:pageRequest}).catch(()=>{});pageRequest='';}
     function cancelPrepare(){++prepareGeneration;if(prepareRequest)api('/api/discovery-cancel',{requestId:prepareRequest}).catch(()=>{});prepareRequest='';preparing=false;clearPlaybackError();}
     $('prepare-cancel').onclick=cancelPrepare;
-    async function prepareItem(item,openStudio=false,keepQueue=false){
+    async function prepareItem(item,openStudio=false,keepQueue=false,audioOnly=false){
         if(!validItem(item)||collection(item))return;
         if(!keepQueue)playbackQueue=nextItems.filter(entry=>!collection(entry));
         cancelPrepare();const generation=++prepareGeneration;preparing=true;if($('now-dialog').open)$('now-dialog').append($('playback-status'));$('playback-status').hidden=false;$('prepare-cancel').hidden=false;$('prepare-cancel').textContent='Cancel';setText('playback-message','Preparing '+item.title+'…');
         try{
             // Direct practice only needs audio. Normal playback still requests
             // video, and entering Practice from the player keeps that video.
-            const mode=item.kind==='video'&&!(macPresentation&&openStudio)?'video':'audio';
+            const mode=item.kind==='video'&&!audioOnly&&!(macPresentation&&openStudio)?'video':'audio';
             const answer=await api('/api/discovery-prepare',{item,mode});
             if(generation!==prepareGeneration){if(answer.requestId)api('/api/discovery-cancel',{requestId:answer.requestId}).catch(()=>{});return;}
             prepareRequest=answer.requestId;
@@ -521,7 +538,7 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
                 if(state.status==='ready')break;
                 if(state.status==='failed'||state.status==='cancelled'){
                     playerError(Error(state.error||'Playback preparation did not finish. Try another item.'));
-                    if(macPresentation&&state.status==='failed'&&state.openYouTube===true)offerYouTube(answer.requestId);
+                    if(macPresentation&&state.status==='failed'&&state.openYouTube===true)offerYouTube(answer.requestId,item,openStudio,state.cachedAudio===true);
                     return;
                 }
                 if(state.progress)setText('playback-message',typeof state.progress==='string'?state.progress:'Preparing '+item.title+'…');

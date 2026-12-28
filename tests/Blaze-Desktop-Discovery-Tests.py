@@ -326,6 +326,9 @@ for line in sys.stdin:
         self.service.verify_playback = True
         for message, reason in [(b'Tunnel connection failed: 403 Forbidden', 'proxy'),
                                 (b'HTTP Error 429', 'limiting'), (b'Sign in to confirm', 'sign-in'),
+                                (b"Sign in to confirm you're not a bot", 'verification on this connection'),
+                                (b'Sign in to confirm your age', 'age verification'),
+                                (b'Private video. Sign in', 'private'),
                                 (b'CERTIFICATE_VERIFY_FAILED', 'certificate'),
                                 (b'Requested format is not available', 'format')]:
             with self.subTest(reason=reason):
@@ -638,6 +641,36 @@ for line in sys.stdin:
         self.assertRaisesRegex(ValueError, 'newer recording', self.service.select, first['requestId'])
         self.assertEqual(self.service.select(second['requestId'])[0], path)
 
+    def test_mac_practice_reuses_only_same_verified_video(self):
+        self.service.verify_playback = True
+        item = self.service._public(recording(kind='video'))
+        folder = self.service.cache_directory
+        video = folder / f'verified-v1-{VIDEO}-video.mp4'
+        other = folder / f'verified-v1-{OTHER}-video.mp4'
+        other.write_bytes(b'wrong song')
+        (folder / f'{VIDEO}-video.mp4').write_bytes(b'legacy')
+        video.symlink_to(other)
+        with patch.object(self.service, '_command', side_effect=d.ProviderError('blocked')) as command:
+            def prepare():
+                request = self.service.prepare({'item': item, 'mode': 'audio'})
+                return request['requestId'], self.wait(request)
+            self.assertEqual(prepare()[1]['status'], 'failed')
+            video.unlink()
+            video.write_bytes(b'correct video')
+            before = video.stat().st_mtime_ns
+            identity, result = prepare()
+            self.assertEqual(result['status'], 'ready')
+            self.assertEqual(self.service.select(identity)[0], video)
+            self.assertEqual(video.stat().st_mtime_ns, before)
+            audio = folder / f'verified-v1-{VIDEO}-audio.m4a'
+            audio.write_bytes(b'correct audio')
+            self.assertEqual(self.service.select(prepare()[0])[0], audio)
+            command.assert_called_once()
+            video.unlink()
+            denied = self.wait(self.service.prepare({'item': item, 'mode': 'video'}))
+            self.assertTrue(denied['cachedAudio'])
+            self.assertEqual(denied['status'], 'failed')
+
     def test_requests_are_bounded_and_cache_history_not_arbitrary_payload(self):
         release = threading.Event()
         def block(job):
@@ -718,6 +751,14 @@ class DesktopDiscoveryHTTPTests(unittest.TestCase):
             identity = request['requestId']
             self.assertTrue(self.service.jobs[identity]['done'].wait(2))
             self.assertTrue(self.service.status(identity)['openYouTube'])
+            self.studio.native_navigation = MagicMock()
+            watch = '/api/discovery-watch'
+            self.assertEqual(self.request(watch, request, token=False)[0], 403)
+            self.assertEqual(self.request(watch, dict(request, url='https://example.org'))[0], 400)
+            self.studio.native_navigation.watch_youtube.assert_not_called()
+            self.assertEqual(self.request(watch, request)[0], 200)
+            self.studio.native_navigation.watch_youtube.assert_called_once_with(self.service, identity)
+            self.assertEqual(self.service.denied_video(identity), VIDEO)
             self.assertEqual(self.request(route, request, token=False)[0], 403)
             self.assertEqual(self.request(route, dict(request, url='https://example.org'))[0], 400)
             self.assertEqual(self.request(route, {'requestId': 'unknown'})[0], 400)

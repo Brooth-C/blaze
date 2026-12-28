@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from music_studio import mac_chrome
+from music_studio import mac_chrome, mac_youtube
 
 
 class View:
@@ -70,6 +70,36 @@ class MacChromeTests(unittest.TestCase):
             actual = getattr(target, selector.decode('ascii').replace(':', '_')).signature
             self.assertEqual(objc.splitSignature(actual), objc.splitSignature(expected), selector)
         target.owner = None
+
+    def test_isolated_youtube_sheet_uses_only_an_exact_video_id(self):
+        for invalid in ('', None, 'https://example.org', 'abcdefghijk?autoplay=1', 'abcdefghijk\n'):
+            self.assertRaises(ValueError, mac_youtube.player_html, invalid)
+        html = mac_youtube.player_html('abcdefghijk')
+        self.assertIn('https://www.youtube-nocookie.com/embed/abcdefghijk?', html)
+        self.assertIn('sandbox=', html)
+        self.assertNotIn('127.0.0.1', html)
+        self.assertNotIn('allow-top-navigation', html)
+        self.assertNotIn('allow-popups', html)
+        self.assertNotIn('pywebview', html)
+
+    def test_watch_rechecks_identity_and_cleans_up_on_close(self):
+        adapter = mac_chrome.MacNavigation(Mock())
+        adapter.native = Mock()
+        adapter.native.attachedSheet.return_value = None
+        discovery = Mock()
+        discovery.denied_video.side_effect = [ValueError('expired'), 'abcdefghijk']
+        with patch.dict(sys.modules, {'AppKit': Mock()}), patch.object(mac_youtube, 'player_sheet') as build:
+            adapter._show_youtube(discovery, 'expired')
+            build.assert_not_called()
+            adapter._show_youtube(discovery, 'current')
+            adapter._show_youtube(discovery, 'duplicate')
+            build.assert_called_once_with('abcdefghijk')
+            sheet = build.return_value
+            sheet.beginSheetModalForWindow_completionHandler_.call_args.args[1](0)
+            self.assertIsNone(adapter.youtube_sheet)
+            sheet.accessoryView.return_value.stopLoading.assert_called_once()
+            sheet.accessoryView.return_value.loadHTMLString_baseURL_.assert_called_once_with('', None)
+            discovery.open_youtube.assert_not_called()
 
     def test_bridge_uses_fixed_methods_and_json_arguments(self):
         for section in mac_chrome.SECTIONS:

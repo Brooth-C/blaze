@@ -190,7 +190,13 @@ def _provider_error(diagnostic):
         return ProviderError('The network proxy could not reach YouTube. Check your proxy settings.')
     if 'http error 429' in text or 'rate-limit' in text:
         return ProviderError('YouTube is limiting requests. Wait a few minutes and try again.')
-    if 'sign in' in text or 'login required' in text or 'private video' in text:
+    if 'not a bot' in text or 'verify you are human' in text:
+        return ProviderError('YouTube needs verification on this connection. Blaze cannot use your browser sign-in.')
+    if 'private video' in text:
+        return ProviderError('This video is private. Check access in YouTube.')
+    if 'confirm your age' in text or 'age-restricted' in text:
+        return ProviderError('YouTube requires age verification for this recording.')
+    if 'sign in' in text or 'login required' in text:
         return ProviderError('YouTube requires sign-in for this request. Blaze uses public access only.')
     if 'requested format is not available' in text or 'no video formats' in text:
         return ProviderError('YouTube did not offer a playable format. Try another recording.')
@@ -727,6 +733,8 @@ class Discovery:
             value = {key: job[key] for key in ('status', 'items', 'error', 'progress')}
             if job['status'] == 'failed' and 'youtube_id' in job and identity == self.latest_prepare:
                 value['openYouTube'] = True
+                if job.get('mode') == 'video' and self._cached(job['youtube_id'], 'audio'):
+                    value['cachedAudio'] = True
             if 'item' in job:
                 value['item'] = self._public(job['item'])
             return value
@@ -816,6 +824,18 @@ class Discovery:
         if self.verify_playback:
             self._remember_playback_order(kept)
 
+    def _playback_path(self, video, mode):
+        suffix = '-video.mp4' if mode == 'video' else '-audio.m4a'
+        return self.cache_directory / (('verified-v1-' if self.verify_playback else '') + video + suffix)
+
+    def _cached(self, video, mode):
+        path = self._playback_path(video, mode)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        return path if S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_MEDIA else None
+
     def prepare(self, body):
         item = self._issued(body.get('item'), True)
         mode = body.get('mode', 'video' if item['kind'] == 'video' else 'audio')
@@ -824,19 +844,21 @@ class Discovery:
         if item['durationMs'] > 7200000:
             raise ValueError('Choose a recording shorter than two hours for playback.')
         suffix = '.mp4' if mode == 'video' else '.m4a'
-        destination = self.cache_directory / (('verified-v1-' if self.verify_playback else '') + item['id'] + '-' + mode + suffix)
+        destination = self._playback_path(item['id'], mode)
 
         def work(job):
-            try:
-                cached = destination.lstat()
-            except FileNotFoundError:
-                cached = None
-            if cached and S_ISREG(cached.st_mode) and 0 < cached.st_size <= MAX_MEDIA:
-                with self.lock:
+            with self.lock:
+                self._check(job)
+                cached = self._cached(item['id'], mode)
+                # Practice already accepts a video source. Keep its identity and
+                # existing analysis instead of requesting a second audio copy.
+                if not cached and self.verify_playback and mode == 'audio':
+                    cached = self._cached(item['id'], 'video')
+                if cached:
                     if not self.verify_playback:
-                        destination.touch()
-                    self._prune(destination if self.verify_playback else None)
-                return {'path': destination, 'item': item, 'progress': 'Ready to play.'}
+                        cached.touch()
+                    self._prune(cached if self.verify_playback else None)
+                    return {'path': cached, 'item': item, 'progress': 'Ready to play.'}
             workspace = Path(tempfile.mkdtemp(prefix='prepare-', dir=self.cache_directory))
             try:
                 # AVC/AAC is shared by WebView2, WKWebView and supported GTK media
@@ -864,7 +886,7 @@ class Discovery:
                     self._check(job)
                     if self.verify_playback:
                         with self.lock:
-                            job['youtube_id'] = item['id']
+                            job.update(youtube_id=item['id'], mode=mode)
                     raise
                 self._check(job)
                 if self.verify_playback and receipt.decode('utf-8', errors='strict').splitlines() != [item['id']]:
@@ -880,7 +902,7 @@ class Discovery:
                 shutil.rmtree(workspace, ignore_errors=True)
         return self._new('prepare', work)
 
-    def open_youtube(self, identity):
+    def denied_video(self, identity):
         """Only the last failed playback can open, using the server-issued ID."""
         with self.lock:
             job = self.jobs.get(identity)
@@ -888,7 +910,10 @@ class Discovery:
                     or identity != self.latest_prepare or not job or job['status'] != 'failed'
                     or not _VIDEO.fullmatch(job.get('youtube_id', ''))):
                 raise ValueError('Select the recording again.')
-            video = job['youtube_id']
+            return job['youtube_id']
+
+    def open_youtube(self, identity):
+        video = self.denied_video(identity)
         try:
             subprocess.run(['/usr/bin/open', 'https://www.youtube.com/watch?v=' + video],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

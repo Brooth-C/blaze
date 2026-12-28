@@ -902,10 +902,16 @@ def create_server(studio, port=0):
                             selection_revision = studio.source_revision
                         self.json({'name': item['title'], 'item': item, 'mediaKind': media_kind(source),
                                    'sourceRevision': selection_revision})
-                    elif path == '/api/discovery-open-youtube' and studio.presentation == 'mac':
+                    elif path in ('/api/discovery-open-youtube', '/api/discovery-watch') and studio.presentation == 'mac':
                         if set(body) != {'requestId'} or not isinstance(body['requestId'], str):
                             raise ValueError('Choose a playback request.')
-                        manager.open_youtube(body['requestId'])
+                        if path == '/api/discovery-watch':
+                            navigation = getattr(studio, 'native_navigation', None)
+                            if not navigation:
+                                raise ValueError('The in-app player is unavailable. Open in YouTube instead.')
+                            navigation.watch_youtube(manager, body['requestId'])
+                        else:
+                            manager.open_youtube(body['requestId'])
                         self.json({'ok': True})
                     elif path == '/api/discovery-cancel':
                         manager.cancel(body.get('requestId'))

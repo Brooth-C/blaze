@@ -40,11 +40,20 @@ Under **Advanced settings → Rhythm processor**, CPU is recommended for the
 beat model. Core ML remains available. This setting applies to the next new
 analysis and leaves saved results, chord recognition and separation settings intact.
 
-In Explore, enter a search or paste a YouTube video link. Blaze uses the video
-ID to preview a link and verifies the recording before playing it. If a search
-fails, choose **Try again**. If YouTube requires sign-in, choose **Open in YouTube**
-to watch the selected video in your browser. The browser keeps your sign-in.
-For practice, you can also open a local file.
+In Explore, enter a search or paste a YouTube video link. Blaze checks the
+recording ID before playing it. If a search fails, choose **Try again**.
+
+### When search works but YouTube asks for verification
+
+- **Watch here** opens the selected video in YouTube’s embedded player. If it
+  also requires sign-in, choose **Open in YouTube** to use your browser.
+  Blaze doesn’t read browser cookies or use your browser sign-in.
+- **Play saved audio** appears if video preparation fails and Blaze has a
+  verified audio copy of that video on your Mac.
+- **Practice** checks for a verified audio or video copy first. If YouTube
+  blocks a new copy, choose **Open file…** to practise with a recording
+  from your Mac. Neither YouTube player sends audio to the chord finder or
+  the stem separator.
 
 Explore sends search terms to YouTube and YouTube Music and uses listening
 history stored on your Mac for recommendations. Separation estimates the piano

@@ -122,12 +122,12 @@ async function fit(page,ids,message){
             opens.push([route.request().method(),route.request().postDataJSON()]);
             return route.fulfill({json:{ok:true}});
         });
-        const failPlayback=async(status,openYouTube)=>{
+        const failPlayback=async(status,openYouTube,practice=false,cachedAudio=false)=>{
             await page.route('**/api/discovery?*',route=>route.fulfill({
-                json:{status,openYouTube,error:'Playback unavailable.'}
+                json:{status,openYouTube,cachedAudio,error:'YouTube needs verification on this connection. Blaze cannot use your browser sign-in.'}
             }),{times:1});
             const prepared=page.waitForResponse(base+'/api/discovery-prepare');
-            await page.locator('.discovery-primary').first().click();
+            await page.locator(practice?'.discovery-item-actions button:first-child':'.discovery-primary').first().click();
             await page.waitForFunction(()=>document.getElementById('prepare-cancel').textContent==='Dismiss');
             return (await (await prepared).json()).requestId;
         };
@@ -140,6 +140,29 @@ async function fit(page,ids,message){
         assert(await openButton.isVisible());
         await page.locator('#prepare-cancel').click();
         assert.equal(await page.locator('#open-youtube').count(),0);
+        await page.evaluate(()=>window.BlazeMac.installNativeChrome({window:true}));
+        const watches=[];
+        await page.route('**/api/discovery-watch',route=>{
+            watches.push(route.request().postDataJSON());
+            return route.fulfill({json:{ok:true}});
+        });
+        const watchId=await failPlayback('failed',true,false,true);
+        await page.setViewportSize({width:570,height:540});
+        await fit(page,['playback-message','watch-youtube','practice-local','play-cached-audio','open-youtube','prepare-cancel'],'Compact recovery actions clipped');
+        await shot(page,'youtube-recovery');
+        assert.deepEqual(watches,[]);
+        await page.locator('#watch-youtube').click();
+        await page.waitForFunction(()=>!document.getElementById('watch-youtube').disabled);
+        assert.deepEqual(watches,[{requestId:watchId}]);
+        await page.locator('#prepare-cancel').click();
+        assert.equal(await page.locator('#playback-actions').count(),0);
+        const imports=await page.evaluate(()=>window.BlazeMac.snapshot().importRequest);
+        await failPlayback('failed',true,true);
+        assert.match(await page.locator('#playback-message').textContent(),/local file/);
+        await page.locator('#practice-local').click();
+        assert.equal(await page.evaluate(()=>window.BlazeMac.snapshot().importRequest),imports+1);
+        assert.equal(await page.locator('#playback-actions').count(),0);
+        await page.setViewportSize({width:1230,height:840});
         const failedId=await failPlayback('failed',true);
         await fit(page,['playback-message','open-youtube','prepare-cancel'],'YouTube action clipped');
         assert.deepEqual(opens,[],'YouTube opened automatically');
