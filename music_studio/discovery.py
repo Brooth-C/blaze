@@ -348,6 +348,8 @@ class Discovery:
                     break
                 if self.jobs[key]['status'] != 'pending':
                     del self.jobs[key]
+            if kind == 'wav':
+                job['progress'] = 'Preparing WAV…'
             pool = self.pool if kind == 'metadata' else self.player_pool
             job['future'] = pool.submit(self._run, job, work)
             return dict(requestId=identity, **({'canWait': True} if self.verify_playback and kind == 'metadata' else {}))
@@ -367,7 +369,9 @@ class Discovery:
                 job.update(status='failed', error=str(error))
         except Exception:
             with self.lock:
-                job.update(status='failed', error=('Playback could not be prepared. Try another recording or check your connection.'
+                job.update(status='failed', error=('Could not prepare WAV. Check the recording and available disk space.'
+                                                  if job['kind'] == 'wav' else
+                                                  'Playback could not be prepared. Try another recording or check your connection.'
                                                   if job['kind'] == 'prepare' else
                                                   'Could not reach the media service. Check your connection and try again.'))
         finally:
@@ -456,7 +460,8 @@ class Discovery:
                     if workspace:
                         total = _workspace_size(workspace)
                         with self.lock:
-                            job['progress'] = f'Preparing playback on this device… {total // (1024 * 1024)} MB'
+                            action = 'Preparing WAV' if job.get('kind') == 'wav' else 'Preparing playback on this device'
+                            job['progress'] = f'{action}… {total // (1024 * 1024)} MB'
                         if total > MAX_MEDIA:
                             raise ProviderError('This recording exceeds the playback cache limit. Try a shorter one.')
                     job['cancel'].wait(.05)
@@ -733,8 +738,10 @@ class Discovery:
             value = {key: job[key] for key in ('status', 'items', 'error', 'progress')}
             if job['status'] == 'failed' and 'youtube_id' in job and identity == self.latest_prepare:
                 value['openYouTube'] = True
-                if job.get('mode') == 'video' and self._cached(job['youtube_id'], 'audio'):
+                if job.get('mode') == 'video' and (self._cached(job['youtube_id'], 'audio') or self._cached(job['youtube_id'], 'wav')):
                     value['cachedAudio'] = True
+            if job['status'] == 'ready' and job['kind'] == 'wav':
+                value['savedFile'] = job['savedFile']
             if 'item' in job:
                 value['item'] = self._public(job['item'])
             return value
@@ -825,7 +832,7 @@ class Discovery:
             self._remember_playback_order(kept)
 
     def _playback_path(self, video, mode):
-        suffix = '-video.mp4' if mode == 'video' else '-audio.m4a'
+        suffix = {'video': '-video.mp4', 'audio': '-audio.m4a', 'wav': '-source.wav'}[mode]
         return self.cache_directory / (('verified-v1-' if self.verify_playback else '') + video + suffix)
 
     def _cached(self, video, mode):
@@ -853,7 +860,7 @@ class Discovery:
                 # Practice already accepts a video source. Keep its identity and
                 # existing analysis instead of requesting a second audio copy.
                 if not cached and self.verify_playback and mode == 'audio':
-                    cached = self._cached(item['id'], 'video')
+                    cached = self._cached(item['id'], 'video') or self._cached(item['id'], 'wav')
                 if cached:
                     if not self.verify_playback:
                         cached.touch()

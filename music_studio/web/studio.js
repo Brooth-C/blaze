@@ -229,6 +229,15 @@ function emptyState(target,title,description,action){
     if(action){const button=document.createElement('button');button.className='primary';button.textContent='Go to Downloads';button.onclick=()=>showSection('downloads');box.append(button);}
     target.append(box);
 }
+async function openDownload(file,button,errorId){
+    button.disabled=true;$(errorId).hidden=true;
+    try{
+        window.BlazeDesktop?.cancelPreparation();
+        await api('/api/download-select',{id:file.id});
+        sourceName='';lastResultId='';applyResult(null);showSection('studio');await refresh();
+    }catch(error){$(errorId).hidden=false;$(errorId).textContent=error.message;}
+    finally{button.disabled=false;}
+}
 function renderLibrary(){
     const query=$('library-search').value.trim().toLocaleLowerCase();
     const files=libraryFiles.filter(file=>(libraryFilter==='all'||isVideo(file)===(libraryFilter==='video'))&&file.name.toLocaleLowerCase().includes(query));
@@ -240,7 +249,7 @@ function renderLibrary(){
         const label=document.createElement('span');label.textContent=file.name;label.title=file.id;
         const type=document.createElement('small');type.className='file-type';type.textContent=isVideo(file)?'Video':'Audio';
         const open=document.createElement('button');open.textContent='Open in Studio';open.setAttribute('aria-label','Open '+file.name+' in Studio');
-        open.onclick=async()=>{open.disabled=true;$('library-error').hidden=true;try{window.BlazeDesktop?.cancelPreparation();await api('/api/download-select',{id:file.id});sourceName='';lastResultId='';applyResult(null);showSection('studio');await refresh();}catch(error){$('library-error').hidden=false;$('library-error').textContent=error.message;}finally{open.disabled=false;}};
+        open.onclick=()=>openDownload(file,open,'library-error');
         const play=document.createElement('button');play.className='library-play';play.textContent='Play';play.setAttribute('aria-label','Play '+file.name);play.onclick=async()=>{play.disabled=true;$('library-error').hidden=true;try{window.BlazeDesktop?.cancelPreparation();await api('/api/download-select',{id:file.id});sourceName='';lastResultId='';applyResult(null);await refresh();if(!window.BlazeMac?.keepBrowsing)window.BlazeDesktop?.openPlayer();media.play().catch(failure);}catch(error){$('library-error').hidden=false;$('library-error').textContent=error.message;}finally{play.disabled=false;}};
         const mark=document.createElement('div');mark.className='file-mark';mark.innerHTML=icon(isVideo(file)?'video':'file');row.append(mark,label,type,play,open);target.append(row);
     }
@@ -268,7 +277,18 @@ async function refreshDownloads(){
             const detail=document.createElement('small');detail.textContent=job.status==='failed'?(job.error||'Download failed'):job.status==='done'?'Complete':job.status==='cancelled'?'Cancelled':`${job.phase||job.status} · ${Math.round(job.progress||0)}% ${job.speed||''}`;
             label.append(detail);row.dataset.status=job.status;
             if(job.status==='downloading'){const progress=document.createElement('progress');progress.max=100;progress.value=job.progress||0;progress.setAttribute('aria-label','Download progress');label.append(progress);}
-            row.append(label);target.append(row);
+            row.append(label);
+            if(macPresentation&&job.mode==='audio'){
+                const file=job.status==='done'&&libraryFiles.find(entry=>entry.id===job.savedFile);
+                if(file){
+                    const open=document.createElement('button');open.textContent='Practice';
+                    open.onclick=()=>openDownload(file,open,'download-error');row.append(open);
+                }else if(job.status==='failed'){
+                    const local=document.createElement('button');local.textContent='Open file…';
+                    local.onclick=()=>window.BlazeMac.action('import');row.append(local);
+                }
+            }
+            target.append(row);
         }
     }catch(error){if(ticket===downloadPollSerial)downloadError(error);}finally{if(ticket===downloadPollSerial){const visible=!$('downloads-panel').hidden||!$('library-panel').hidden;if(!macPresentation||downloadsBusy||(visible&&!document.hidden))downloadTimer=setTimeout(refreshDownloads,1500);}}
 }
@@ -514,7 +534,13 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
     $('now-seek').addEventListener('pointercancel',()=>{nowScrubbing=false;updatePlayer();});
     $('now-fullscreen').onclick=()=>{if(!media.classList.contains('audio-only')){const fullscreen=media.requestFullscreen||media.webkitRequestFullscreen;if(fullscreen)Promise.resolve(fullscreen.call(media)).catch(playerError);else if(media.webkitEnterFullscreen)media.webkitEnterFullscreen();}else $('fullscreen').click();};
     $('now-studio').onclick=()=>{closeNow();showSection('studio');};
-    function downloadItem(item){if(!validItem(item)||!item.url)return;closeNow();showSection('downloads');$('download-urls').value=item.url;$('download-mode').value=item.kind==='video'?'video':'audio';$('download-mode').onchange();$('download-urls').focus();$('download-error').hidden=true;}
+    function downloadItem(item){
+        if(!validItem(item)||!item.url)return;
+        closeNow();showSection('downloads');$('download-urls').value=item.url;
+        $('download-mode').value=macPresentation||item.kind!=='video'?'audio':'video';
+        if(macPresentation){$('download-format').value='wav';$('download-playlist').checked=false;}
+        $('download-mode').onchange();$('download-urls').focus();$('download-error').hidden=true;
+    }
     $('now-download').onclick=()=>downloadItem(selectedItem);
     function cancelPage(){pendingPageKey='';clearTimeout(pageTimer);if(pageRequest)api('/api/discovery-cancel',{requestId:pageRequest}).catch(()=>{});pageRequest='';}
     function cancelPrepare(){++prepareGeneration;if(prepareRequest)api('/api/discovery-cancel',{requestId:prepareRequest}).catch(()=>{});prepareRequest='';preparing=false;clearPlaybackError();}

@@ -93,7 +93,8 @@ class PracticeAudio:
                     ratio = 2 ** (semitones / 12)
                     filters = f'aresample=44100,asetrate={44100 * ratio:.10f},aresample=44100,atempo={1 / ratio:.10f}'
                     process = subprocess.Popen([str(self.studio.ffmpeg), '-nostdin', '-v', 'error', '-y', '-i', str(source),
-                        '-vn', '-af', filters, '-c:a', 'pcm_f32le', '-fs', str(LIMIT), str(target)],
+                        '-map', '0:a:0', '-vn', *(['-af', filters] if semitones else []),
+                        '-c:a', 'pcm_f32le', '-fs', str(LIMIT), str(target)],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     deadline = time.monotonic() + 900
                     try:

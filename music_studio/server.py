@@ -949,7 +949,10 @@ def create_server(studio, port=0):
                     if not studio.downloader:
                         raise ValueError('Open the complete Blaze app to use downloading.')
                     if path == '/api/download-start':
-                        studio.downloader.start(body)
+                        if studio.presentation == 'mac' and body.get('mode') == 'audio' and body.get('format') == 'wav':
+                            studio.downloader.start(body, discovery=discovery())
+                        else:
+                            studio.downloader.start(body)
                     elif path == '/api/download-cancel':
                         studio.downloader.cancel()
                     elif path == '/api/download-folder':

@@ -163,6 +163,22 @@ async function fit(page,ids,message){
         assert.equal(await page.evaluate(()=>window.BlazeMac.snapshot().importRequest),imports+1);
         assert.equal(await page.locator('#playback-actions').count(),0);
         await page.setViewportSize({width:1230,height:840});
+        // A single selected recording defaults to WAV, even for a video.
+        await page.evaluate(()=>{document.getElementById('download-playlist').checked=true;});
+        await page.locator('.discovery-item-actions button[title="Download"]').last().click();
+        assert.equal(await page.locator('#download-mode').inputValue(),'audio');
+        assert.equal(await page.locator('#download-format').inputValue(),'wav');
+        assert.equal(await page.locator('#download-playlist').isChecked(),false);
+        assert.match(await page.locator('#download-urls').inputValue(),/v=fffffffffff/);
+        await page.route('**/api/downloads',route=>route.fulfill({json:{
+            busy:false,files:[{id:'Golden Hour.wav',name:'Golden Hour.wav'}],
+            jobs:[{title:'Golden Hour.wav',mode:'audio',savedFile:'Golden Hour.wav',status:'done'}]
+        }}));
+        await page.evaluate(()=>refreshDownloads());
+        await page.locator('#download-jobs button').click();
+        await page.waitForFunction(()=>sourceName==='Golden Hour.wav'&&!document.getElementById('studio-panel').hidden);
+        await page.unroute('**/api/downloads');
+        await page.evaluate(()=>window.BlazeMac.navigate('explore'));
         const failedId=await failPlayback('failed',true);
         await fit(page,['playback-message','open-youtube','prepare-cancel'],'YouTube action clipped');
         assert.deepEqual(opens,[],'YouTube opened automatically');

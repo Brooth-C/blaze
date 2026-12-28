@@ -43,6 +43,12 @@ analysis and leaves saved results, chord recognition and separation settings int
 In Explore, enter a search or paste a YouTube video link. Blaze checks the
 recording ID before playing it. If a search fails, choose **Try again**.
 
+To save a recording you have permission to download, click its download
+button in Explore. Blaze selects **Audio → WAV** for that one recording.
+Click **Download**, then **Practice** beside the completed file. If the
+recording is already in the verified playback cache, WAV conversion runs
+locally. You can still choose Video or another audio format before starting.
+
 ### When search works but YouTube asks for verification
 
 - **Watch here** opens the selected video in YouTube’s embedded player. If it

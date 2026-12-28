@@ -19,6 +19,7 @@ class Downloads:
         self.tracker = blaze.DownloadTracker()
         self.lock = threading.RLock()
         self.worker = None
+        self.saved_wavs = {}
 
     def executable(self, name):
         """Use only tools packaged with the desktop app, never a PATH fallback."""
@@ -36,6 +37,9 @@ class Downloads:
     def state(self):
         with self.tracker.lock:
             jobs = [asdict(j) for j in self.tracker.jobs.values()]
+            for row in jobs:
+                if row['id'] in self.saved_wavs:
+                    row['savedFile'] = self.saved_wavs[row['id']]
         return {'busy': bool(self.worker and self.worker.is_alive()), 'jobs': jobs,
                 'output': str(self.output), 'files': self.files()}
 
@@ -66,7 +70,7 @@ class Downloads:
             raise ValueError('The downloaded media is missing.')
         return p
 
-    def start(self, body):
+    def start(self, body, *, discovery=None):
         with self.lock:
             if self.worker and self.worker.is_alive():
                 raise ValueError('Finish or cancel the current downloads first.')
@@ -95,6 +99,10 @@ class Downloads:
                     if blaze._shutdown_requested:
                         self.tracker.update_job(identity, status='failed', error='Cancelled; partial files are kept.')
                         continue
+                    if discovery and mode == 'audio' and fmt == 'wav' and not body.get('playlist'):
+                        from .mac_youtube_wav import download
+                        if download(discovery, u, self.output, self.tracker, identity, self.saved_wavs, lambda: blaze._shutdown_requested):
+                            continue
                     engine.download(u, self.output, mode, bool(body.get('playlist')), identity)
             self.worker = threading.Thread(target=run, name='BlazeDownloads', daemon=True)
             self.worker.start()
