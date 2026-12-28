@@ -1,0 +1,45 @@
+name: Verify the parallel Mac download
+on:
+  push:
+    branches: [downloads/mac-0.19.14-parallel]
+permissions:
+  contents: read
+jobs:
+  download:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - name: Verify the public helper and the public GitHub release ZIP
+        run: |
+          set -euo pipefail
+          export HOME="$(mktemp -d "$RUNNER_TEMP/Blaze Test.XXXXXXXX")"
+          cd "$HOME"
+          src='https://raw.githubusercontent.com/Brooth-C/blaze/92500f684afeac78ca874075396fa41201536565/tools/downloads'
+          curl -q -fsSL --retry 3 "$src/Blaze-Parallel-Download.zip" -o helper.zip
+          curl -q -fsSL --retry 3 "$src/Download-Blaze.command" -o helper.txt
+          unzip -q helper.zip
+          cmp helper.txt Download-Blaze.command
+          test -x Download-Blaze.command
+          /bin/bash -n Download-Blaze.command
+          cache="$HOME/Library/Caches/com.broothc.blaze.download-0.19.14"
+          mkdir -p "$cache"
+          # Simulate one fully received range and a truncated second range.
+          curl -q -fsSL --retry 3 --range 0-33554431 --max-filesize 33554432 -w 'Range status %{http_code}\n' 'https://github.com/Brooth-C/blaze/releases/download/macos-v0.19.14/Blaze-Mac-arm64.zip' -o "$cache/0000.part"
+          echo incomplete > "$cache/0001.part"
+          time ./Download-Blaze.command | tee progress.txt
+          grep 'Reusing part 1 of 36' progress.txt
+          grep 'Downloaded part 2 of 36' progress.txt
+          file="$HOME/Downloads/Blaze-Mac-0.19.14-arm64.zip"
+          echo "23708fb866df53df0206852d775a7ec160f5f27f6fc0602e79176d68bf9b5989  $file" | shasum -a 256 -c
+          unzip -tq "$file"
+          test ! -e "$cache/lock"
+          test ! -e "$cache/0000.part"
+          ./Download-Blaze.command
+          mv "$file" verified.zip
+          echo occupied > "$file"
+          if ./Download-Blaze.command; then exit 1; fi
+          test "$(cat "$file")" = occupied
