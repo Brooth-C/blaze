@@ -60,7 +60,7 @@ class PracticeAudioTests(unittest.TestCase):
         self.assertAlmostEqual(peak, 440 * 2 ** (2 / 12), delta=2)
         self.assertAlmostEqual(len(samples) / 44100, 2, delta=.08)
         self.assertIn('+2', answer['filename'])
-        self.assertEqual(self.studio.source, self.source)
+        self.assertEqual(self.studio.source, self.source.resolve())
         self.assertEqual(self.studio.source_revision, 0)
         self.assertEqual(self.audio.request({'sourceRevision': 0, 'kind': 'source', 'semitones': 2})['requestId'], answer['requestId'])
 
