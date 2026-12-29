@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+from stat import S_ISREG
 import subprocess
 import tempfile
 import time
@@ -45,7 +46,83 @@ def _verify(path):
         raise ProviderError('The WAV recording is incomplete. Try again.') from None
 
 
+def _stamp(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _remember(manager, video, destination):
+    """Only link files this app published, never a title or a filename match."""
+    index = manager.directory / 'saved-wavs'
+    try:
+        index.mkdir(exist_ok=True)
+        if index.is_symlink():
+            return
+        with tempfile.TemporaryDirectory(dir=index) as tmp:
+            record = Path(tmp) / 'receipt'
+            record.write_text(json.dumps([destination.name, _stamp(destination.lstat())]), encoding='utf-8')
+            record.replace(index / video)
+    except OSError:
+        # The completed export remains usable even if the index cannot be saved.
+        pass
+
+
+def saved_wav(manager, video):
+    root = manager.download_directory
+    if root is None or not re.fullmatch(r'[A-Za-z0-9_-]{11}', video):
+        return None
+    receipt = manager.directory / 'saved-wavs' / video
+    try:
+        info = receipt.lstat()
+        if not S_ISREG(info.st_mode) or info.st_size > 4096 or receipt.parent.is_symlink():
+            return None
+        name, stamp = json.loads(receipt.read_text(encoding='utf-8'))
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith('.wav'):
+            return None
+        path = root / name
+        info = path.lstat()
+        if (S_ISREG(info.st_mode) and 44 < info.st_size < MAX_MEDIA and _stamp(info) == stamp
+                and path.resolve().parent == root):
+            return path, stamp
+    except (OSError, ValueError, RuntimeError, TypeError):
+        pass
+    return None
+
+
+def restore_saved_wav(manager, job, video, workspace):
+    saved = saved_wav(manager, video)
+    if not saved:
+        return None
+    path, stamp = saved
+    target = workspace / 'restored.wav'
+    try:
+        # Keep the playback cache boundary and guard against a concurrent edit.
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as source:
+            if _stamp(os.fstat(source.fileno())) != stamp:
+                return None
+            with target.open('xb') as outgoing:
+                while chunk := source.read(1024 * 1024):
+                    manager._check(job)
+                    outgoing.write(chunk)
+                    if outgoing.tell() > stamp[2]:
+                        return None
+            if _stamp(os.fstat(source.fileno())) != stamp:
+                return None
+        _verify(target)
+        with manager.lock:
+            manager._check(job)
+            retained = manager._playback_path(video, 'wav')
+            target.replace(retained)
+            manager._prune(retained)
+            return retained
+    except (OSError, ProviderError):
+        raise ProviderError('Could not open the saved WAV. Choose the file in your Library.') from None
+
+
 def _transfer(manager, job, video, output):
+    existing = saved_wav(manager, video)
+    if existing and existing[0].parent == output:
+        _verify(existing[0])
+        return {'savedFile': existing[0].name, 'progress': 'Complete'}
     with manager.lock:
         known = manager.issued.get(('video', video)) or manager.issued.get(('song', video))
         title = known['title'] if known else 'YouTube'
@@ -93,6 +170,7 @@ def _transfer(manager, job, video, output):
                     continue
             else:
                 raise ProviderError('Choose another download folder.')
+        _remember(manager, video, destination)
         if not cached and not local:
             # The user already has a complete export. Cache maintenance failures
             # must not turn a successful save into a failed download.

@@ -526,7 +526,8 @@ def create_server(studio, port=0):
                 from .discovery import Discovery
                 tools = studio.downloader.tools if studio.downloader else Path(studio.ffmpeg).parent
                 studio.discovery = Discovery(studio.directory, tools, studio.ffmpeg,
-                                             verify_playback=studio.presentation == 'mac')
+                                             verify_playback=studio.presentation == 'mac',
+                                             download_directory=getattr(studio.downloader, 'output', None))
             return studio.discovery
 
     def practice_sessions():

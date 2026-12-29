@@ -49,17 +49,26 @@ Click **Download**, then **Practice** beside the completed file. If the
 recording is already in the verified playback cache, WAV conversion runs
 locally. You can still choose Video or another audio format before starting.
 
+Blaze remembers the filename and file identity of new single-video WAV
+downloads on this Mac. Even when the temporary playback copy expires,
+paste the same link to reuse an unchanged WAV. A moved, replaced or edited
+file needs to be opened manually.
+
 ### When search works but YouTube asks for verification
 
-- **Watch here** opens the selected video in YouTube’s embedded player. If it
-  also requires sign-in, choose **Open in YouTube** to use your browser.
+- **Practice with YouTube** (or **Watch here** after Play) opens the
+  embedded player. Start playback, choose **Set A** and then **Set B** to
+  repeat a passage. **Speed** shows the rates offered for this video.
+  If the player requires sign-in, **Open in YouTube** opens your browser.
   Blaze doesn’t read browser cookies or use your browser sign-in.
 - **Play saved audio** appears if video preparation fails and Blaze has a
   verified audio copy of that video on your Mac.
 - **Practice** checks for a verified audio or video copy first. If YouTube
   blocks a new copy, choose **Open file…** to practise with a recording
-  from your Mac. Neither YouTube player sends audio to the chord finder or
-  the stem separator.
+  from your Mac. For your own uploads, you can
+  [download a copy in YouTube Studio](https://support.google.com/youtube/answer/56100).
+  Chords, stems and WAV export require a local recording. Embedded playback
+  does not give Blaze the audio file.
 
 Explore sends search terms to YouTube and YouTube Music and uses listening
 history stored on your Mac for recommendations. Separation estimates the piano

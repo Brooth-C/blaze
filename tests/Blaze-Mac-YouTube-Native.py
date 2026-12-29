@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 import time
+from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from music_studio.mac_chrome import MacNavigation
@@ -44,8 +45,22 @@ def main():
         player.evaluateJavaScript_completionHandler_(
             "document.querySelector('iframe').src", lambda value, error: answer.append((value, error)))
         pump_until(lambda: answer)
-        assert answer == [('https://www.youtube-nocookie.com/embed/jNQXAC9IVRw?playsinline=1', None)], answer
-        assert player.frame().size.width >= 480 and player.frame().size.height >= 270
+        url = urlsplit(answer[0][0])
+        assert url.scheme == 'https' and url.netloc == 'www.youtube-nocookie.com'
+        assert url.path == '/embed/jNQXAC9IVRw'
+        params = parse_qs(url.query)
+        assert params['enablejsapi'] == ['1'] and params['origin'] == ['https://com.broothc.blaze']
+        state = []
+        player.evaluateJavaScript_completionHandler_(
+            "JSON.stringify({controls:document.querySelectorAll('nav button').length,"
+            "api:!!window.YT?.Player,ready:typeof player?.getCurrentTime==='function'})",
+            lambda value, error: state.append((value, error)))
+        pump_until(lambda: state)
+        import json
+        features = json.loads(state[0][0])
+        assert features['controls'] == 4
+        print('YouTube sheet checks', features)
+        assert player.frame().size.width >= 480 and player.frame().size.height >= 340
         sheet.buttons()[0].performClick_(None)
         pump_until(lambda: adapter.youtube_sheet is None and not window.attachedSheet())
         assert sheet.accessoryView() is None

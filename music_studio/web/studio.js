@@ -464,11 +464,11 @@ $('download-urls').addEventListener('input',()=>{$('download-error').hidden=true
             };
             actions.append(button);
         };
-        if(openStudio)setText('playback-message',$('playback-message').textContent+' Open a local file to practise.');
+        if(openStudio)setText('playback-message',$('playback-message').textContent+' For chords or WAV export, open a local file.');
         if(cachedAudio)add('play-cached-audio','Play saved audio',()=>prepareItem(item,false,true,true));
         add('practice-local','Open file…',()=>window.BlazeMac.action('import'));
         if(document.body.dataset.nativeWindow==='true'){
-            add('watch-youtube','Watch here',async()=>{
+            add('watch-youtube',openStudio?'Practice with YouTube':'Watch here',async()=>{
                 media.pause();
                 await api('/api/discovery-watch',{requestId});
             });

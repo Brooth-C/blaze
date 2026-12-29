@@ -270,7 +270,7 @@ def canonical_item(value, playable=False):
 
 
 class Discovery:
-    def __init__(self, directory, tools, ffmpeg, verify_playback=False):
+    def __init__(self, directory, tools, ffmpeg, verify_playback=False, download_directory=None):
         self.directory = Path(directory) / 'discovery'
         self.directory.mkdir(parents=True, exist_ok=True)
         self.cache_directory = self.directory / 'playback'
@@ -279,6 +279,7 @@ class Discovery:
         self.art_directory.mkdir(exist_ok=True)
         self.tools, self.ffmpeg = Path(tools), Path(ffmpeg)
         self.verify_playback, self.latest_prepare = verify_playback, None
+        self.download_directory = Path(download_directory).resolve() if verify_playback and download_directory else None
         self.catalogue = None
         if verify_playback and sys.platform == 'darwin' and (
                 getattr(sys, 'frozen', False) or self.tools.parent.name == 'Resources'):
@@ -525,6 +526,13 @@ class Discovery:
         return self._query(job, alternate, scope, limit)
 
     def _lookup_video(self, job, identity, scope):
+        if self.download_directory:
+            from .mac_youtube_wav import saved_wav
+            saved = saved_wav(self, identity)
+            if saved:
+                title = saved[0].stem.rsplit(' [' + identity + ']', 1)[0]
+                return [normalize({'id': identity, 'title': title, 'creator': 'Saved on this Mac'},
+                                  'songs', strict_identity=True)]
         # The public oEmbed endpoint only needs a video ID. Opening a link
         # should not negotiate media formats or start playback.
         url = 'https://www.youtube.com/watch?v=' + identity
@@ -868,6 +876,11 @@ class Discovery:
                     return {'path': cached, 'item': item, 'progress': 'Ready to play.'}
             workspace = Path(tempfile.mkdtemp(prefix='prepare-', dir=self.cache_directory))
             try:
+                if self.download_directory and mode == 'audio':
+                    from .mac_youtube_wav import restore_saved_wav
+                    restored = restore_saved_wav(self, job, item['id'], workspace)
+                    if restored:
+                        return {'path': restored, 'item': item, 'progress': 'Ready to play.'}
                 # AVC/AAC is shared by WebView2, WKWebView and supported GTK media
                 # backends. Do not promise that arbitrary codecs can play in HTML.
                 formats = ('bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'

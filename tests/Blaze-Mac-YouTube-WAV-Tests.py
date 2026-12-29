@@ -30,7 +30,8 @@ class YouTubeWavTests(unittest.TestCase):
         self.decoder = shutil.which('ffmpeg')
         self.studio = Studio(self.root, self.decoder or 'ffmpeg')
         self.studio.presentation = 'mac'
-        self.discovery = self.studio.discovery = d.Discovery(self.root, tools, self.studio.ffmpeg, verify_playback=True)
+        self.discovery = self.studio.discovery = d.Discovery(self.root, tools, self.studio.ffmpeg, verify_playback=True,
+                                                             download_directory=self.root / 'downloads')
         self.downloads = self.studio.downloader = Downloads(self.root, tools, self.root / 'downloads')
         self.addCleanup(self.studio.close)
         self.item = self.discovery._public(d.normalize({'id': VIDEO, 'title': 'Origin'}, strict_identity=True))
@@ -73,6 +74,45 @@ class YouTubeWavTests(unittest.TestCase):
             self.assertEqual(self.downloads.select(second['savedFile']).read_bytes(), original)
             self.assertEqual(target.read_bytes(), b'user modification')
             command.assert_called_once()
+
+    def test_paste_practice_and_download_after_cache_eviction_and_restart(self):
+        with patch.object(self.discovery, '_command', side_effect=self.fixture):
+            first = self.download()
+        original = self.downloads.select(first['savedFile'])
+        self.discovery._playback_path(VIDEO, 'wav').unlink()
+        self.discovery.close()
+        self.discovery = self.studio.discovery = d.Discovery(
+            self.root, self.root / 'bin', self.studio.ffmpeg, verify_playback=True,
+            download_directory=self.downloads.output)
+        with patch.object(d, 'build_opener', side_effect=AssertionError('Unnecessary network lookup')), \
+                patch.object(self.discovery, '_command', side_effect=AssertionError('Unnecessary download')):
+            request = self.discovery.request({'action': 'search', 'query': self.body['urls'][0]})
+            identity = request['requestId']
+            self.assertTrue(self.discovery.jobs[identity]['done'].wait(3))
+            self.item = self.discovery.status(identity)['items'][0]
+            self.assertEqual(self.item['kind'], 'song')
+            self.assertEqual(self.item['id'], VIDEO)
+            self.assertEqual(self.download()['savedFile'], first['savedFile'])
+            self.assertEqual(len(self.downloads.files()), 1)
+            restored = self.prepare()
+            self.assertNotEqual(restored, original)
+            self.assertEqual(restored.read_bytes(), original.read_bytes())
+
+    def test_replaced_wav_and_untrusted_receipt_are_not_opened(self):
+        from music_studio.mac_youtube_wav import saved_wav
+        with patch.object(self.discovery, '_command', side_effect=self.fixture):
+            first = self.download()
+        original = self.downloads.select(first['savedFile'])
+        self.assertTrue(saved_wav(self.discovery, VIDEO))
+        original.write_bytes(b'changed')
+        self.assertIsNone(saved_wav(self.discovery, VIDEO))
+        original.unlink()
+        original.symlink_to(self.discovery._playback_path(VIDEO, 'wav'))
+        self.assertIsNone(saved_wav(self.discovery, VIDEO))
+        receipt = self.discovery.directory / 'saved-wavs' / VIDEO
+        for invalid in ('bad json', '[]', '[null, null]', '["../private.wav", null]'):
+            receipt.write_text(invalid)
+            self.assertIsNone(saved_wav(self.discovery, VIDEO))
 
     def test_verified_practice_media_can_be_saved_offline(self):
         if not self.decoder:
